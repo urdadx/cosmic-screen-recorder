@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Screen Recorder
+Comment=Record your screen, then edit it with zooms and backgrounds
+Exec=cosmic-screen-recorder %f
+Icon=io.github.urdadx.CosmicScreenRecorder
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=record;screen;capture;video;screencast;
+StartupWMClass=io.github.urdadx.CosmicScreenRecorder
+MimeType=video/mp4;video/x-matroska;video/webm;
