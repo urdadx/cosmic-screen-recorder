@@ -1,6 +1,6 @@
 # COSMIC Screen Recorder
 
-A light screen recorder for the COSMIC desktop, built with [libcosmic](https://github.com/pop-os/libcosmic). Record your screen or a window, then trim it, add smooth zooms and a background, and export it as MP4 or GIF. Everything runs on the CPU.
+A light screen recorder for the COSMIC desktop, built with [libcosmic](https://github.com/pop-os/libcosmic). Record your screen or a window with system sound and your microphone, then trim it, add smooth zooms and a background, and export it as MP4 or GIF. Everything runs on the CPU.
 
 ![Screen Recorder](docs/demo.gif)
 

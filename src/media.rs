@@ -14,11 +14,14 @@ use crate::render;
 
 /// Frames are decoded and exported at this rate.
 pub const FPS: f64 = 30.0;
-/// Source frames for the preview are decoded at most this wide, which keeps
-/// zoomed-in previews sharp without decoding full size.
-const DECODE_MAX_WIDTH: u32 = 1280;
-/// The preview picture is at most this wide.
-const PREVIEW_MAX_WIDTH: u32 = 800;
+/// Source frames for the preview are decoded at most this wide: full size
+/// for screens up to 1080p, so zoomed-in previews stay sharp. The renderer
+/// shrinks them smoothly for the unzoomed view.
+const DECODE_MAX_WIDTH: u32 = 1920;
+/// Preview size until the editor knows how much room it has.
+const PREVIEW_DEFAULT_WIDTH: u32 = 960;
+/// The preview is drawn at the size it is shown, up to this wide.
+const PREVIEW_MAX_WIDTH: u32 = 2560;
 
 #[derive(Debug, Clone)]
 pub struct Info {
@@ -29,9 +32,33 @@ pub struct Info {
     /// Size source frames are decoded at for the preview.
     pub dec_w: u32,
     pub dec_h: u32,
-    /// Size of the rendered preview.
+    /// Size of the rendered preview, matching the pixels it covers on
+    /// screen so it is shown without being stretched.
     pub pre_w: u32,
     pub pre_h: u32,
+    pub has_audio: bool,
+}
+
+impl Info {
+    /// Sizes the preview to fill a `w`×`h` pixel area, keeping its shape.
+    /// Returns whether the size changed.
+    pub fn fit_preview(&mut self, w: u32, h: u32) -> bool {
+        if w < 16 || h < 16 {
+            return false;
+        }
+        let aspect = self.src_w as f64 / self.src_h as f64;
+        let w = if w as f64 / h as f64 > aspect {
+            (h as f64 * aspect) as u32
+        } else {
+            w
+        };
+        // Unlike fit(), this also enlarges small sources.
+        let pw = (w.min(PREVIEW_MAX_WIDTH) & !1).max(2);
+        let ph = (((pw as f64 / aspect).round() as u32) & !1).max(2);
+        let changed = (pw, ph) != (self.pre_w, self.pre_h);
+        (self.pre_w, self.pre_h) = (pw, ph);
+        changed
+    }
 }
 
 fn fit(w: u32, h: u32, max_w: u32) -> (u32, u32) {
@@ -43,8 +70,8 @@ fn fit(w: u32, h: u32, max_w: u32) -> (u32, u32) {
 /// Reads the length and size of a video.
 pub async fn probe(path: PathBuf) -> Result<Info, String> {
     let out = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0"])
-        .args(["-show_entries", "stream=width,height:format=duration"])
+        .args(["-v", "error"])
+        .args(["-show_entries", "stream=codec_type,width,height:format=duration"])
         .args(["-of", "default=noprint_wrappers=1"])
         .arg(&path)
         .output()
@@ -53,9 +80,9 @@ pub async fn probe(path: PathBuf) -> Result<Info, String> {
     let text = String::from_utf8_lossy(&out.stdout);
     let field = |key: &str| -> Option<f64> {
         text.lines()
-            .find_map(|l| l.strip_prefix(&format!("{key}=")))
-            .and_then(|v| v.trim().parse().ok())
+            .find_map(|l| l.strip_prefix(&format!("{key}=")).and_then(|v| v.trim().parse().ok()))
     };
+    let has_audio = text.lines().any(|l| l.trim() == "codec_type=audio");
     let (w, h) = (field("width").unwrap_or(0.0), field("height").unwrap_or(0.0));
     let duration = field("duration").unwrap_or(0.0);
     if w <= 0.0 || h <= 0.0 || duration <= 0.0 {
@@ -63,7 +90,7 @@ pub async fn probe(path: PathBuf) -> Result<Info, String> {
     }
     let (src_w, src_h) = ((w as u32) & !1, (h as u32) & !1);
     let (dec_w, dec_h) = fit(src_w, src_h, DECODE_MAX_WIDTH);
-    let (pre_w, pre_h) = fit(src_w, src_h, PREVIEW_MAX_WIDTH);
+    let (pre_w, pre_h) = fit(src_w, src_h, PREVIEW_DEFAULT_WIDTH);
     Ok(Info {
         duration,
         src_w,
@@ -72,6 +99,7 @@ pub async fn probe(path: PathBuf) -> Result<Info, String> {
         dec_h,
         pre_w,
         pre_h,
+        has_audio,
     })
 }
 
@@ -204,6 +232,7 @@ impl Hash for Playback {
         self.run.hash(state);
         self.path.hash(state);
         self.from.to_bits().hash(state);
+        (self.info.pre_w, self.info.pre_h).hash(state);
         self.project.render_key().hash(state);
         self.project.end.to_bits().hash(state);
         (Arc::as_ptr(&self.background) as usize).hash(state);
@@ -235,6 +264,21 @@ pub fn play(p: &Playback) -> impl Stream<Item = PlayEvent> + use<> {
             let _ = tx.send(PlayEvent::Ended).await;
             return;
         };
+        // Sound plays through ffmpeg, started together with the pictures;
+        // it is stopped when playback stops (the stream is dropped).
+        let _sound = i.has_audio.then(|| {
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-nostdin", "-ss", &format!("{:.3}", p.from)])
+                .args(["-t", &format!("{length:.3}"), "-i"])
+                .arg(&p.path)
+                .args(["-vn", "-f", "pulse", "-buffer_duration", "40", "Screen Recorder preview"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .ok()
+        });
         let size = render::Yuv::size(i.dec_w, i.dec_h);
         let mut src = vec![0u8; size];
         let mut yuv = vec![0u8; render::Yuv::size(i.pre_w, i.pre_h)];
@@ -385,7 +429,8 @@ async fn export_inner(
                 .args(["-t", &format!("{length:.3}")])
                 .args(["-vf", &format!("scale={w}:{h}:flags=lanczos")])
                 .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
-                .args(["-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart"])
+                .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+                .args(["-map", "0:v:0", "-map", "0:a:0?", "-c:a", "aac", "-b:a", "160k"])
                 .arg(&out),
         )
         .await;
@@ -492,6 +537,12 @@ async fn draw_video(
     if format == Format::Gif {
         enc.args(["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"]);
     } else {
+        if info.has_audio {
+            // The same stretch of sound, straight from the source.
+            enc.args(["-ss", &format!("{:.3}", project.start), "-t", &format!("{length:.3}"), "-i"])
+                .arg(path)
+                .args(["-map", "0:v", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"]);
+        }
         enc.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-movflags", "+faststart"]);
     }
     let mut enc = enc
@@ -502,24 +553,50 @@ async fn draw_video(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| e.to_string())?;
-    let mut enc_in = enc.stdin.take().ok_or("encoder failed")?;
+    let enc_in = enc.stdin.take().ok_or("encoder failed")?;
 
+    // Decoding, drawing and encoding overlap: while one frame is drawn the
+    // next is being decoded and the last one encoded.
     let total = (length * fps).ceil().max(1.0);
     let background = Arc::new(background);
-    let mut src = vec![0u8; render::Yuv::size(dw, dh)];
-    let mut frame = vec![0u8; render::Yuv::size(w, h)];
+    let src_size = render::Yuv::size(dw, dh);
+    let out_size = render::Yuv::size(w, h);
+    let (raw_tx, mut raw_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(3);
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(3);
+    // Spent buffers go back to be reused.
+    let (free_src_tx, mut free_src_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(6);
+    let (free_out_tx, mut free_out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(6);
+    let reader = tokio::spawn(async move {
+        loop {
+            let mut buf = free_src_rx.try_recv().unwrap_or_else(|_| vec![0u8; src_size]);
+            if src_out.read_exact(&mut buf).await.is_err() || raw_tx.send(buf).await.is_err() {
+                break;
+            }
+        }
+    });
+    let writer = tokio::spawn(async move {
+        let mut enc_in = enc_in;
+        while let Some(f) = done_rx.recv().await {
+            if enc_in.write_all(&f).await.is_err() {
+                return;
+            }
+            let _ = free_out_tx.try_send(f);
+        }
+    });
     let mut n = 0u64;
-    while src_out.read_exact(&mut src).await.is_ok() {
+    while let Some(s) = raw_rx.recv().await {
         let at = project.start + n as f64 / fps;
         let cam = project.camera(at);
-        let (s, mut f, bgd, bgs) = (src, frame, background.clone(), project.bg.clone());
-        (src, frame) = tokio::task::spawn_blocking(move || {
+        let mut f = free_out_rx.try_recv().unwrap_or_else(|_| vec![0u8; out_size]);
+        let (bgd, bgs) = (background.clone(), project.bg.clone());
+        let (s, f) = tokio::task::spawn_blocking(move || {
             render::render(&s, dw, dh, &bgd, &bgs, cam, w, h, &mut f);
             (s, f)
         })
         .await
         .map_err(|e| e.to_string())?;
-        if enc_in.write_all(&frame).await.is_err() {
+        let _ = free_src_tx.try_send(s);
+        if done_tx.send(f).await.is_err() {
             break;
         }
         n += 1;
@@ -528,7 +605,9 @@ async fn draw_video(
             let _ = tx.send(ExportEvent::Progress(p)).await;
         }
     }
-    drop(enc_in);
+    drop(done_tx);
+    let _ = writer.await;
+    reader.abort();
     let status = enc.wait().await.map_err(|e| e.to_string())?;
     let _ = dec.wait().await;
     if status.success() && n > 0 {

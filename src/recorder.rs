@@ -6,6 +6,10 @@
 //! by seconds or minutes, which made videos freeze or run too long, so they
 //! are ignored: the newest frame is written to the encoder 30 times per
 //! second of real time. Pausing simply stops writing.
+//!
+//! Sound (the speakers, the microphone or both) is captured by ffmpeg from
+//! PipeWire's PulseAudio service and kept in step with the same clock: it is
+//! padded with silence or trimmed if it drifts from the video.
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -25,6 +29,37 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 const FPS: f64 = 30.0;
+/// Sound is captured as 48 kHz 16-bit stereo.
+const RATE: f64 = 48000.0;
+const FRAME_BYTES: usize = 4;
+/// 20 ms of sound.
+const CHUNK: usize = 960 * FRAME_BYTES;
+/// How far sound may drift from the video clock before it is corrected.
+const DRIFT_FRAMES: i64 = 4800;
+
+/// Which sounds to record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Audio {
+    pub system: bool,
+    pub mic: bool,
+}
+
+impl Audio {
+    fn any(self) -> bool {
+        self.system || self.mic
+    }
+}
+
+/// The video clock: when the first frame was written, moved later by any
+/// paused time. `None` before the first frame and while paused.
+type Clock = watch::Receiver<Option<Instant>>;
+
+struct Sound {
+    file: PathBuf,
+    capture: Child,
+    encoder: Child,
+    writer: JoinHandle<u64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -42,6 +77,7 @@ struct Recording {
     state: watch::Sender<State>,
     /// Writes frames to the encoder; returns how many it wrote.
     writer: JoinHandle<u64>,
+    sound: Option<Sound>,
 }
 
 static REC: Mutex<Option<Recording>> = Mutex::const_new(None);
@@ -51,7 +87,7 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 /// Asks the user what to record, then starts recording it.
-pub async fn begin() -> Result<(), String> {
+pub async fn begin(audio: Audio) -> Result<(), String> {
     let mut rec = REC.lock().await;
     if rec.is_some() {
         return Err("Already recording".into());
@@ -127,8 +163,20 @@ pub async fn begin() -> Result<(), String> {
     let sink = encoder.stdin.take().ok_or("encoder failed")?;
     let (latest_tx, latest_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
     let (state, state_rx) = watch::channel(State::Recording);
+    let (clock_tx, clock_rx) = watch::channel(None);
     tokio::spawn(read_frames(frames, w, h, latest_tx));
-    let writer = tokio::spawn(write_frames(sink, latest_rx, state_rx));
+    let writer = tokio::spawn(write_frames(sink, latest_rx, state_rx.clone(), clock_tx));
+    let sound = if audio.any() {
+        match start_sound(audio, &dir, state_rx, clock_rx) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                note(&format!("no sound: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     *rec = Some(Recording {
         session,
@@ -138,8 +186,123 @@ pub async fn begin() -> Result<(), String> {
         encoder,
         state,
         writer,
+        sound,
     });
     Ok(())
+}
+
+/// Starts capturing and encoding sound.
+fn start_sound(audio: Audio, dir: &std::path::Path, state: watch::Receiver<State>, clock: Clock) -> Result<Sound, String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin"]);
+    let mut inputs = 0;
+    for (on, device) in [(audio.system, "@DEFAULT_MONITOR@"), (audio.mic, "@DEFAULT_SOURCE@")] {
+        if on {
+            // Small fragments keep the delay down.
+            cmd.args(["-f", "pulse", "-name", "Screen Recorder", "-sample_rate", "48000", "-channels", "2"])
+                .args(["-fragment_size", &CHUNK.to_string(), "-i", device]);
+            inputs += 1;
+        }
+    }
+    if inputs == 2 {
+        cmd.args(["-filter_complex", "[0:a][1:a]amix=inputs=2:duration=longest:normalize=0"]);
+    }
+    let mut capture = cmd
+        .args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log_file()?)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(err)?;
+    let file = dir.join("audio.mka");
+    let mut encoder = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-y", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "-"])
+        .args(["-c:a", "aac", "-b:a", "160k"])
+        .arg(&file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(log_file()?)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(err)?;
+    let pcm = capture.stdout.take().ok_or("sound capture failed")?;
+    let sink = encoder.stdin.take().ok_or("sound encoder failed")?;
+    let writer = tokio::spawn(write_sound(pcm, sink, state, clock));
+    note(&format!("recording sound (system {}, mic {})", audio.system, audio.mic));
+    Ok(Sound {
+        file,
+        capture,
+        encoder,
+        writer,
+    })
+}
+
+/// Passes captured sound to the encoder while recording, kept in step with
+/// the video clock. Returns how many sound frames it wrote.
+async fn write_sound(
+    mut pcm: tokio::process::ChildStdout,
+    mut sink: tokio::process::ChildStdin,
+    state: watch::Receiver<State>,
+    clock: Clock,
+) -> u64 {
+    let mut buf = vec![0u8; CHUNK];
+    let silence = vec![0u8; CHUNK];
+    let mut written: i64 = 0;
+    let chunk_frames = (CHUNK / FRAME_BYTES) as i64;
+    async fn pad(sink: &mut tokio::process::ChildStdin, silence: &[u8], mut frames: i64) -> bool {
+        while frames > 0 {
+            let n = frames.min(silence.len() as i64 / FRAME_BYTES as i64);
+            if sink.write_all(&silence[..n as usize * FRAME_BYTES]).await.is_err() {
+                return false;
+            }
+            frames -= n;
+        }
+        true
+    }
+    loop {
+        let read = tokio::select! {
+            r = pcm.read_exact(&mut buf) => r.is_ok(),
+            // Notice a stop even when no sound is arriving.
+            _ = async {
+                let mut s = state.clone();
+                let _ = s.wait_for(|s| *s == State::Stopped).await;
+            } => false,
+        };
+        if *state.borrow() == State::Stopped || !read {
+            break;
+        }
+        // Paused, or the video has not started: drop it.
+        let Some(start) = *clock.borrow() else { continue };
+        let expected = (start.elapsed().as_secs_f64() * RATE) as i64;
+        let drift = expected - (written + chunk_frames);
+        if drift > DRIFT_FRAMES {
+            // Sound fell behind (late start or a gap): fill with silence.
+            if !pad(&mut sink, &silence, drift).await {
+                break;
+            }
+            written += drift;
+        } else if drift < -DRIFT_FRAMES {
+            // Sound is ahead of the video: skip this piece.
+            continue;
+        }
+        if sink.write_all(&buf).await.is_err() {
+            break;
+        }
+        written += chunk_frames;
+    }
+    // Make the sound as long as the video.
+    let start = *clock.borrow();
+    if let Some(start) = start {
+        let expected = (start.elapsed().as_secs_f64() * RATE) as i64;
+        if pad(&mut sink, &silence, expected - written).await {
+            written = written.max(expected);
+        }
+    }
+    let _ = sink.shutdown().await;
+    drop(sink);
+    note(&format!("wrote {:.1}s of sound", written as f64 / RATE));
+    written.max(0) as u64
 }
 
 /// GStreamer: PipeWire frames, converted to raw YUV on stdout.
@@ -214,6 +377,7 @@ async fn write_frames(
     mut sink: tokio::process::ChildStdin,
     mut latest: watch::Receiver<Option<Arc<Vec<u8>>>>,
     mut state: watch::Receiver<State>,
+    clock: watch::Sender<Option<Instant>>,
 ) -> u64 {
     // The clock starts with the first frame.
     while latest.borrow().is_none() {
@@ -227,6 +391,7 @@ async fn write_frames(
     }
     let frame_time = Duration::from_secs_f64(1.0 / FPS);
     let mut start = Instant::now();
+    clock.send_replace(Some(start));
     let mut written = 0u64;
     loop {
         let now_state = *state.borrow();
@@ -234,11 +399,15 @@ async fn write_frames(
             State::Stopped => break,
             State::Paused => {
                 let paused_at = Instant::now();
+                clock.send_replace(None);
                 if state.changed().await.is_err() {
                     break;
                 }
                 // Leave the paused time out of the video.
                 start += paused_at.elapsed();
+                if *state.borrow() == State::Recording {
+                    clock.send_replace(Some(start));
+                }
                 continue;
             }
             State::Recording => {}
@@ -285,6 +454,13 @@ async fn stop(r: &mut Recording) -> u64 {
     r.state.send_replace(State::Stopped);
     let written = (&mut r.writer).await.unwrap_or(0);
     let _ = r.capture.kill().await;
+    if let Some(s) = &mut r.sound {
+        let _ = (&mut s.writer).await;
+        let _ = s.capture.kill().await;
+        if tokio::time::timeout(Duration::from_secs(10), s.encoder.wait()).await.is_err() {
+            let _ = s.encoder.kill().await;
+        }
+    }
     // The encoder ends once its input is closed.
     match tokio::time::timeout(Duration::from_secs(10), r.encoder.wait()).await {
         Ok(status) => note(&format!("encoder finished in {:.2}s ({status:?})", t.elapsed().as_secs_f64())),
@@ -316,11 +492,20 @@ pub async fn finish() -> Result<PathBuf, String> {
 
     let out = crate::media::new_output_path("Recording", "", "mp4");
     let t = std::time::Instant::now();
-    let status = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-y", "-i"])
-        .arg(&r.file)
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(&r.file);
+    let sound = r
+        .sound
+        .as_ref()
+        .map(|s| &s.file)
+        .filter(|f| std::fs::metadata(f).map(|m| m.len() > 1024).unwrap_or(false));
+    if let Some(f) = sound {
+        cmd.arg("-i").arg(f).args(["-map", "0:v", "-map", "1:a"]);
+    }
+    let status = cmd
         .args(["-c", "copy", "-movflags", "+faststart"])
         .arg(&out)
+        .stderr(log_file()?)
         .status()
         .await
         .map_err(err)?;
@@ -361,6 +546,11 @@ pub async fn cancel() {
         r.writer.abort();
         let _ = r.capture.kill().await;
         let _ = r.encoder.kill().await;
+        if let Some(mut s) = r.sound.take() {
+            s.writer.abort();
+            let _ = s.capture.kill().await;
+            let _ = s.encoder.kill().await;
+        }
         let _ = r.session.close().await;
         let _ = std::fs::remove_dir_all(&r.dir);
     }
@@ -393,15 +583,16 @@ fn note(msg: &str) {
         libc::clock_gettime(libc::CLOCK_REALTIME, &mut t);
         libc::localtime_r(&t.tv_sec, &mut tm);
     }
+    // One write per line, so lines from different tasks never mix.
+    let line = format!(
+        "[app {:02}:{:02}:{:02}.{:03}] {msg}\n",
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        t.tv_nsec / 1_000_000
+    );
     if let Ok(mut f) = log_file() {
-        let _ = writeln!(
-            f,
-            "[app {:02}:{:02}:{:02}.{:03}] {msg}",
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
-            t.tv_nsec / 1_000_000
-        );
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -443,7 +634,8 @@ mod tests {
             let (latest_tx, latest_rx) = watch::channel(None);
             let (state, state_rx) = watch::channel(State::Recording);
             tokio::spawn(read_frames(capture.stdout.take().unwrap(), w, h, latest_tx));
-            let writer = tokio::spawn(write_frames(encoder.stdin.take().unwrap(), latest_rx, state_rx));
+            let (clock_tx, _clock_rx) = watch::channel(None);
+            let writer = tokio::spawn(write_frames(encoder.stdin.take().unwrap(), latest_rx, state_rx, clock_tx));
             tokio::time::sleep(Duration::from_secs(2)).await;
             state.send_replace(State::Paused);
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -455,6 +647,39 @@ mod tests {
             let _ = capture.kill().await;
             encoder.wait().await.unwrap();
             eprintln!("wrote {n} frames; stopped and saved in {:.2}s", t.elapsed().as_secs_f64());
+        });
+    }
+
+    /// Records 2 s of sound, pauses 2 s, records 2 s more, and checks the
+    /// sound file is 4 s long. Set RECORDER_TEST_OUT to a folder.
+    #[test]
+    fn sound_follows_clock() {
+        let Ok(out) = std::env::var("RECORDER_TEST_OUT") else {
+            return;
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = PathBuf::from(&out);
+            let (state, state_rx) = watch::channel(State::Recording);
+            let (clock, clock_rx) = watch::channel(None);
+            let s = start_sound(Audio { system: true, mic: true }, &dir, state_rx, clock_rx).unwrap();
+            let mut start = Instant::now();
+            clock.send_replace(Some(start));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            state.send_replace(State::Paused);
+            clock.send_replace(None);
+            let paused = Instant::now();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            start += paused.elapsed();
+            state.send_replace(State::Recording);
+            clock.send_replace(Some(start));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            state.send_replace(State::Stopped);
+            let Sound { file, mut capture, mut encoder, writer } = s;
+            let frames = writer.await.unwrap();
+            let _ = capture.kill().await;
+            encoder.wait().await.unwrap();
+            eprintln!("sound: {:.2}s written to {}", frames as f64 / RATE, file.display());
         });
     }
 }

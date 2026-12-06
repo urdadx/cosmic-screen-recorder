@@ -101,24 +101,44 @@ fn rgb_to_yuv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     (y, u, v)
 }
 
-/// Converts a YUV 4:2:0 frame to RGBA for display.
+/// Converts a YUV 4:2:0 frame to RGBA for display (integer BT.601).
 pub fn yuv_to_rgba(src: &[u8], w: u32, h: u32) -> Vec<u8> {
     let mut out = vec![0u8; (w * h * 4) as usize];
     let [(yp, _, _), (up, cw, _), (vp, _, _)] = Yuv::planes(src, w, h);
-    par_rows(&mut out, (w * 4) as usize, |y, row| {
-        for x in 0..w as usize {
-            let c = (y as usize / 2) * cw as usize + x / 2;
-            let yy = 1.164 * (yp[y as usize * w as usize + x] as f32 - 16.0);
-            let u = up[c] as f32 - 128.0;
-            let v = vp[c] as f32 - 128.0;
-            let i = x * 4;
-            row[i] = (yy + 1.596 * v).clamp(0.0, 255.0) as u8;
-            row[i + 1] = (yy - 0.392 * u - 0.813 * v).clamp(0.0, 255.0) as u8;
-            row[i + 2] = (yy + 2.017 * u).clamp(0.0, 255.0) as u8;
-            row[i + 3] = 255;
+    let (w, cw) = (w as usize, cw as usize);
+    par_rows(&mut out, w * 4, |y, row| {
+        let y = y as usize;
+        let yr = &yp[y * w..(y + 1) * w];
+        let ur = &up[(y / 2) * cw..(y / 2) * cw + cw];
+        let vr = &vp[(y / 2) * cw..(y / 2) * cw + cw];
+        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            let c = 298 * (yr[x] as i32 - 16) + 128;
+            let (d, e) = (ur[(x / 2).min(cw - 1)] as i32 - 128, vr[(x / 2).min(cw - 1)] as i32 - 128);
+            px[0] = ((c + 409 * e) >> 8).clamp(0, 255) as u8;
+            px[1] = ((c - 100 * d - 208 * e) >> 8).clamp(0, 255) as u8;
+            px[2] = ((c + 516 * d) >> 8).clamp(0, 255) as u8;
+            px[3] = 255;
         }
     });
     out
+}
+
+/// Halves a plane with a 2×2 box filter.
+fn halve(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let (w_us, nw_us) = (w as usize, nw as usize);
+    let mut out = vec![0u8; nw_us * nh as usize];
+    par_rows(&mut out, nw_us, |y, row| {
+        let y0 = (2 * y as usize).min(h as usize - 1);
+        let y1 = (y0 + 1).min(h as usize - 1);
+        let (r0, r1) = (&src[y0 * w_us..(y0 + 1) * w_us], &src[y1 * w_us..(y1 + 1) * w_us]);
+        for (x, px) in row.iter_mut().enumerate() {
+            let a = (2 * x).min(w_us - 1);
+            let b = (a + 1).min(w_us - 1);
+            *px = ((r0[a] as u32 + r0[b] as u32 + r1[a] as u32 + r1[b] as u32 + 2) / 4) as u8;
+        }
+    });
+    (out, nw, nh)
 }
 
 /// Runs `f(y, row)` for every row of an image (`stride` bytes per row), on
@@ -264,8 +284,18 @@ pub fn render(
     for (p, (dst, pw, ph)) in Yuv::planes_mut(out, w, h).into_iter().enumerate() {
         // Chroma planes are half size: scale everything by their ratio.
         let k = pw as f32 / w as f32;
-        let (sp, sw, sh) = src_planes[p];
+        let (sp0, mut sw, mut sh) = src_planes[p];
         let bgp = bg_planes[p].0;
+        // Bilinear sampling skips source pixels when shrinking more than
+        // 2×, which makes text jagged and shimmery. Halve the source with a
+        // box filter first until the step is at most 2× (a mipmap).
+        let mut mip: Option<Vec<u8>> = None;
+        while sw >= 4 && sh >= 4 && (sw as f32 / (l.w * k)) * view.inv > 2.0 {
+            let (v, nw, nh) = halve(mip.as_deref().unwrap_or(sp0), sw, sh);
+            (sw, sh) = (nw, nh);
+            mip = Some(v);
+        }
+        let sp = mip.as_deref().unwrap_or(sp0);
         draw_plane(
             dst,
             pw,

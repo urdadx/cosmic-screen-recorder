@@ -84,6 +84,8 @@ struct Editor {
     selected: Option<usize>,
     /// Export progress (0..1) while exporting.
     export: Option<f32>,
+    /// Pixels the preview has on screen.
+    area: Option<(u32, u32)>,
 }
 
 struct Swatch {
@@ -98,6 +100,40 @@ struct App {
     swatches: Vec<Swatch>,
     /// Index into `Format::ALL` used for exports.
     format: usize,
+    /// Which sounds to record.
+    audio: recorder::Audio,
+}
+
+/// ~/.config/cosmic-screen-recorder/audio
+fn audio_settings_path() -> PathBuf {
+    std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"))
+        .join("cosmic-screen-recorder")
+        .join("audio")
+}
+
+/// Sound settings: system sound on and microphone off unless changed.
+fn load_audio() -> recorder::Audio {
+    let text = std::fs::read_to_string(audio_settings_path()).unwrap_or_default();
+    let flag = |key: &str, default: bool| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .map(|v| v.trim() == "1")
+            .unwrap_or(default)
+    };
+    recorder::Audio {
+        system: flag("system", true),
+        mic: flag("mic", false),
+    }
+}
+
+fn save_audio(a: recorder::Audio) {
+    let path = audio_settings_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, format!("system={}\nmic={}\n", a.system as u8, a.mic as u8));
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +170,10 @@ enum Message {
     Exported(ExportEvent),
     OpenFolder,
     NewRecording,
+    SystemSound(bool),
+    Microphone(bool),
+    /// The preview area's size on screen (logical pixels).
+    PreviewArea(Size),
 }
 
 impl From<Edit> for Message {
@@ -199,6 +239,7 @@ impl Editor {
             wanted: None,
             selected: None,
             export: None,
+            area: None,
         }
     }
 
@@ -393,6 +434,7 @@ impl Application for App {
             note: None,
             swatches,
             format: 1,
+            audio: load_audio(),
         };
         app.core.set_auto_blur(Default::default());
         if let Some(id) = app.core.main_window_id() {
@@ -410,7 +452,7 @@ impl Application for App {
                 self.note = None;
                 self.mode = Mode::Choosing;
                 let resize = self.resize(SMALL);
-                let begin = Task::perform(recorder::begin(), |r| app_action(Message::Started(r)));
+                let begin = Task::perform(recorder::begin(self.audio), |r| app_action(Message::Started(r)));
                 return Task::batch([resize, begin]);
             }
             Message::Started(Ok(())) => {
@@ -502,7 +544,10 @@ impl Application for App {
                 let note = &mut self.note;
                 if let Mode::Editor(ed) = &mut self.mode {
                     match result {
-                        Ok(info) => {
+                        Ok(mut info) => {
+                            if let Some((w, h)) = ed.area {
+                                info.fit_preview(w, h);
+                            }
                             ed.project = Project::new(info.duration);
                             ed.info = Some(info);
                             let bg = ed.update_background();
@@ -731,6 +776,35 @@ impl Application for App {
                     self.note = note;
                 }
             }
+            Message::SystemSound(on) => {
+                self.audio.system = on;
+                save_audio(self.audio);
+            }
+            Message::Microphone(on) => {
+                self.audio.mic = on;
+                save_audio(self.audio);
+            }
+            Message::PreviewArea(size) => {
+                let scale = self.core.scale_factor();
+                let area = (
+                    (size.width as f64 * scale as f64).floor() as u32,
+                    (size.height as f64 * scale as f64).floor() as u32,
+                );
+                if let Some(ed) = self.editor() {
+                    if ed.area == Some(area) {
+                        return Task::none();
+                    }
+                    ed.area = Some(area);
+                    if let Some(info) = &mut ed.info {
+                        if info.fit_preview(area.0, area.1) {
+                            // Redraw everything at the new size.
+                            ed.wallpapers.clear();
+                            ed.bg_key = 0;
+                            return ed.edited();
+                        }
+                    }
+                }
+            }
             Message::OpenFolder => {
                 let _ = std::process::Command::new("xdg-open")
                     .arg(media::videos_dir())
@@ -790,6 +864,18 @@ impl Application for App {
                     widget::text::title3("Screen Recorder").into(),
                     widget::text::body("Pick a screen or window, record, then edit the clip.").into(),
                     button.into(),
+                    widget::row::with_children(vec![
+                        widget::checkbox(self.audio.system)
+                            .label("System sound")
+                            .on_toggle(Message::SystemSound)
+                            .into(),
+                        widget::checkbox(self.audio.mic)
+                            .label("Microphone")
+                            .on_toggle(Message::Microphone)
+                            .into(),
+                    ])
+                    .spacing(spacing.space_m)
+                    .into(),
                 ])
                 .spacing(spacing.space_s)
                 .align_x(Alignment::Center);
@@ -868,9 +954,11 @@ impl App {
 
         // Preview, with the zoom-area picker on top while a zoom is selected.
         let picture: Element<Message> = match &ed.frame {
+            // Drawn at the exact pixel size it covers, so shown 1:1.
             Some(h) => widget::image(h.clone())
                 .width(Length::Fill)
                 .height(Length::Fill)
+                .content_fit(cosmic::iced::ContentFit::ScaleDown)
                 .into(),
             None => widget::Space::new().width(Length::Fill).height(Length::Fill).into(),
         };
@@ -892,7 +980,10 @@ impl App {
                 );
             }
         }
-        let preview = widget::container(preview.width(Length::Fill).height(Length::Fill))
+        let preview = cosmic::iced::widget::sensor(preview.width(Length::Fill).height(Length::Fill))
+            .on_show(Message::PreviewArea)
+            .on_resize(Message::PreviewArea);
+        let preview = widget::container(preview)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(spacing.space_xs)
@@ -1144,7 +1235,9 @@ mod tests {
         let out_dir = std::env::var("RECORDER_TEST_OUT").ok().map(PathBuf::from);
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let info = media::probe(PathBuf::from(&video)).await.unwrap();
+            let mut info = media::probe(PathBuf::from(&video)).await.unwrap();
+            // About the room the preview has in a maximised 1366×768 window.
+            info.fit_preview(1060, 600);
             for (label, from, gradient) in [("start", 0.0, false), ("middle", info.duration / 2.0, true)] {
                 let mut project = Project::new(info.duration);
                 if gradient {
