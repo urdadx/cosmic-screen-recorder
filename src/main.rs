@@ -2,6 +2,7 @@
 //! video on a timeline with trims, smooth zooms and backgrounds, and export.
 //! Recording and rendering use the CPU only.
 
+mod files;
 mod media;
 mod overlay;
 mod project;
@@ -86,6 +87,8 @@ struct Editor {
     export: Option<f32>,
     /// Pixels the preview has on screen.
     area: Option<(u32, u32)>,
+    /// What is typed in the file name box.
+    name: String,
 }
 
 struct Swatch {
@@ -100,40 +103,10 @@ struct App {
     swatches: Vec<Swatch>,
     /// Index into `Format::ALL` used for exports.
     format: usize,
-    /// Which sounds to record.
-    audio: recorder::Audio,
-}
-
-/// ~/.config/cosmic-screen-recorder/audio
-fn audio_settings_path() -> PathBuf {
-    std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"))
-        .join("cosmic-screen-recorder")
-        .join("audio")
-}
-
-/// Sound settings: system sound on and microphone off unless changed.
-fn load_audio() -> recorder::Audio {
-    let text = std::fs::read_to_string(audio_settings_path()).unwrap_or_default();
-    let flag = |key: &str, default: bool| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
-            .map(|v| v.trim() == "1")
-            .unwrap_or(default)
-    };
-    recorder::Audio {
-        system: flag("system", true),
-        mic: flag("mic", false),
-    }
-}
-
-fn save_audio(a: recorder::Audio) {
-    let path = audio_settings_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, format!("system={}\nmic={}\n", a.system as u8, a.mic as u8));
+    /// Sound and save-folder settings.
+    settings: files::Settings,
+    /// Where the last export went, for the next Save dialog.
+    export_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,8 +141,19 @@ enum Message {
     Export,
     SetFormat(usize),
     Exported(ExportEvent),
-    OpenFolder,
+    OpenFolder(PathBuf),
     NewRecording,
+    /// Change the folder new recordings are saved in.
+    ChooseFolder,
+    FolderChosen(Option<PathBuf>),
+    /// The file name box in the editor.
+    NameInput(String),
+    Rename,
+    /// Move the recording to another folder.
+    MoveRecording,
+    MoveTo(Option<PathBuf>),
+    Moved(Result<PathBuf, String>),
+    ExportTo(Option<PathBuf>),
     SystemSound(bool),
     Microphone(bool),
     /// The preview area's size on screen (logical pixels).
@@ -223,7 +207,6 @@ fn app_action(m: Message) -> cosmic::Action<Message> {
 impl Editor {
     fn new(path: PathBuf) -> Self {
         Self {
-            path,
             info: None,
             project: Project::new(0.0),
             src: None,
@@ -240,6 +223,8 @@ impl Editor {
             selected: None,
             export: None,
             area: None,
+            name: files::stem(&path),
+            path,
         }
     }
 
@@ -434,7 +419,8 @@ impl Application for App {
             note: None,
             swatches,
             format: 1,
-            audio: load_audio(),
+            settings: files::Settings::load(),
+            export_dir: None,
         };
         app.core.set_auto_blur(Default::default());
         if let Some(id) = app.core.main_window_id() {
@@ -452,7 +438,7 @@ impl Application for App {
                 self.note = None;
                 self.mode = Mode::Choosing;
                 let resize = self.resize(SMALL);
-                let begin = Task::perform(recorder::begin(self.audio), |r| app_action(Message::Started(r)));
+                let begin = Task::perform(recorder::begin(self.settings.audio), |r| app_action(Message::Started(r)));
                 return Task::batch([resize, begin]);
             }
             Message::Started(Ok(())) => {
@@ -510,7 +496,9 @@ impl Application for App {
             Message::Stop => {
                 if matches!(self.mode, Mode::Recording { .. }) {
                     self.mode = Mode::Saving;
-                    return Task::perform(recorder::finish(), |r| app_action(Message::Saved(r)));
+                    return Task::perform(recorder::finish(self.settings.folder.clone()), |r| {
+                        app_action(Message::Saved(r))
+                    });
                 }
             }
             Message::Discard => {
@@ -519,7 +507,11 @@ impl Application for App {
             }
             Message::Discarded => self.mode = Mode::Idle,
             Message::Saved(Ok(path)) => {
-                self.note = Some(format!("Recording saved to Videos as \u{201c}{}\u{201d}", short_name(&path)));
+                self.note = Some(format!(
+                    "Recording saved to {} as \u{201c}{}\u{201d}",
+                    files::folder_label(path.parent().unwrap_or(&path)),
+                    short_name(&path)
+                ));
                 return self.open_editor(path);
             }
             Message::Saved(Err(e)) => {
@@ -535,7 +527,9 @@ impl Application for App {
                 self.note = Some(e);
                 if matches!(self.mode, Mode::Recording { .. }) {
                     self.mode = Mode::Saving;
-                    return Task::perform(recorder::finish(), |r| app_action(Message::Saved(r)));
+                    return Task::perform(recorder::finish(self.settings.folder.clone()), |r| {
+                        app_action(Message::Saved(r))
+                    });
                 }
             }
             Message::Checked(Ok(())) => {}
@@ -744,6 +738,7 @@ impl Application for App {
             }
             Message::Export => {
                 let format = self.format;
+                let export_dir = self.export_dir.clone();
                 if let Some(ed) = self.editor() {
                     if ed.export.is_some() {
                         return Task::none();
@@ -751,9 +746,38 @@ impl Application for App {
                     let Some(info) = ed.info.clone() else {
                         return Task::none();
                     };
+                    let _ = info;
+                    ed.playing = false;
+                    // Ask where to save it, starting next to the last export
+                    // (or the recording) with the recording's name.
+                    let f = Format::ALL[format];
+                    let folder = export_dir
+                        .or_else(|| ed.path.parent().map(PathBuf::from))
+                        .unwrap_or_else(media::videos_dir);
+                    let name = format!("{}{}.{}", ed.name.trim(), f.suffix(), f.ext());
+                    let title = format!("Export {}", Format::LABELS[format]);
+                    return Task::perform(files::pick_save(title, name, folder, f.ext()), |p| {
+                        app_action(Message::ExportTo(p))
+                    });
+                }
+            }
+            Message::ExportTo(out) => {
+                let format = self.format;
+                let Some(out) = out else { return Task::none() };
+                self.export_dir = out.parent().map(PathBuf::from);
+                if let Some(ed) = self.editor() {
+                    let Some(info) = ed.info.clone() else {
+                        return Task::none();
+                    };
+                    if ed.export.is_some() || out == ed.path {
+                        if out == ed.path {
+                            self.note = Some("Choose another name: that is the recording itself".into());
+                        }
+                        return Task::none();
+                    }
                     ed.playing = false;
                     ed.export = Some(0.0);
-                    let stream = media::export(ed.path.clone(), ed.project.clone(), info, Format::ALL[format]);
+                    let stream = media::export(ed.path.clone(), ed.project.clone(), info, Format::ALL[format], out);
                     self.note = None;
                     return Task::run(stream, |e| app_action(Message::Exported(e)));
                 }
@@ -766,7 +790,11 @@ impl Application for App {
                         ExportEvent::Done(result) => {
                             ed.export = None;
                             note = Some(match result {
-                                Ok(path) => format!("Exported to Videos as \u{201c}{}\u{201d}", short_name(&path)),
+                                Ok(path) => format!(
+                                    "Exported to {} as \u{201c}{}\u{201d}",
+                                    files::folder_label(path.parent().unwrap_or(&path)),
+                                    short_name(&path)
+                                ),
                                 Err(e) => e,
                             });
                         }
@@ -777,12 +805,95 @@ impl Application for App {
                 }
             }
             Message::SystemSound(on) => {
-                self.audio.system = on;
-                save_audio(self.audio);
+                self.settings.audio.system = on;
+                self.settings.save();
             }
             Message::Microphone(on) => {
-                self.audio.mic = on;
-                save_audio(self.audio);
+                self.settings.audio.mic = on;
+                self.settings.save();
+            }
+            Message::ChooseFolder => {
+                let start = self.settings.folder.clone();
+                return Task::perform(files::pick_folder("Save recordings in".into(), start), |p| {
+                    app_action(Message::FolderChosen(p))
+                });
+            }
+            Message::FolderChosen(Some(dir)) => {
+                self.settings.folder = dir;
+                self.settings.save();
+            }
+            Message::FolderChosen(None) => {}
+            Message::NameInput(text) => {
+                if let Some(ed) = self.editor() {
+                    ed.name = text;
+                }
+            }
+            Message::Rename => {
+                let Some(ed) = self.editor() else { return Task::none() };
+                if ed.name.trim() == files::stem(&ed.path) {
+                    return Task::none();
+                }
+                match files::valid_name(&ed.name) {
+                    Ok(name) => {
+                        let ext = ed.path.extension().map(|e| e.to_string_lossy().into_owned());
+                        let file = match ext {
+                            Some(e) => format!("{name}.{e}"),
+                            None => name.to_string(),
+                        };
+                        let to = ed.path.with_file_name(file);
+                        return Task::perform(files::move_file(ed.path.clone(), to), |r| {
+                            app_action(Message::Moved(r))
+                        });
+                    }
+                    Err(e) => {
+                        ed.name = files::stem(&ed.path);
+                        self.note = Some(e);
+                    }
+                }
+            }
+            Message::MoveRecording => {
+                if let Some(ed) = self.editor() {
+                    let start = ed.path.parent().map(PathBuf::from).unwrap_or_else(media::videos_dir);
+                    return Task::perform(files::pick_folder("Move recording to".into(), start), |p| {
+                        app_action(Message::MoveTo(p))
+                    });
+                }
+            }
+            Message::MoveTo(Some(dir)) => {
+                if let Some(ed) = self.editor() {
+                    let Some(name) = ed.path.file_name() else { return Task::none() };
+                    let to = dir.join(name);
+                    return Task::perform(files::move_file(ed.path.clone(), to), |r| {
+                        app_action(Message::Moved(r))
+                    });
+                }
+            }
+            Message::MoveTo(None) => {}
+            Message::Moved(result) => {
+                let mut note = None;
+                if let Some(ed) = self.editor() {
+                    match result {
+                        Ok(path) => {
+                            note = Some(format!(
+                                "Recording is now \u{201c}{}\u{201d} in {}",
+                                short_name(&path),
+                                files::folder_label(path.parent().unwrap_or(&path))
+                            ));
+                            ed.name = files::stem(&path);
+                            ed.path = path;
+                            // Playback reopens the file under its new name.
+                            if ed.playing {
+                                ed.play_from = ed.pos;
+                                ed.run += 1;
+                            }
+                        }
+                        Err(e) => {
+                            ed.name = files::stem(&ed.path);
+                            note = Some(e);
+                        }
+                    }
+                }
+                self.note = note;
             }
             Message::PreviewArea(size) => {
                 let scale = self.core.scale_factor();
@@ -805,9 +916,9 @@ impl Application for App {
                     }
                 }
             }
-            Message::OpenFolder => {
+            Message::OpenFolder(dir) => {
                 let _ = std::process::Command::new("xdg-open")
-                    .arg(media::videos_dir())
+                    .arg(dir)
                     .spawn();
             }
         }
@@ -865,11 +976,11 @@ impl Application for App {
                     widget::text::body("Pick a screen or window, record, then edit the clip.").into(),
                     button.into(),
                     widget::row::with_children(vec![
-                        widget::checkbox(self.audio.system)
+                        widget::checkbox(self.settings.audio.system)
                             .label("System sound")
                             .on_toggle(Message::SystemSound)
                             .into(),
-                        widget::checkbox(self.audio.mic)
+                        widget::checkbox(self.settings.audio.mic)
                             .label("Microphone")
                             .on_toggle(Message::Microphone)
                             .into(),
@@ -882,7 +993,23 @@ impl Application for App {
                 if let Some(n) = note {
                     col = col.push(n);
                 }
-                col = col.push(widget::button::text("Open Videos folder").on_press(Message::OpenFolder));
+                col = col.push(
+                    widget::row::with_children(vec![
+                        widget::text::body(format!(
+                            "Save to: {}",
+                            files::folder_label(&self.settings.folder)
+                        ))
+                        .into(),
+                        widget::button::text("Change\u{2026}")
+                            .on_press_maybe(matches!(self.mode, Mode::Idle).then_some(Message::ChooseFolder))
+                            .into(),
+                        widget::button::text("Open")
+                            .on_press(Message::OpenFolder(self.settings.folder.clone()))
+                            .into(),
+                    ])
+                    .spacing(spacing.space_xs)
+                    .align_y(Alignment::Center),
+                );
                 widget::container(col).center(Length::Fill).into()
             }
             Mode::Recording {
@@ -1062,7 +1189,11 @@ impl App {
         }
         footer = footer
             .push(widget::Space::new().width(Length::Fill))
-            .push(widget::button::text("Open Videos folder").on_press(Message::OpenFolder))
+            .push(
+                widget::button::text("Open folder").on_press(Message::OpenFolder(
+                    ed.path.parent().map(PathBuf::from).unwrap_or_else(media::videos_dir),
+                )),
+            )
             .push(widget::button::text("New recording").on_press(Message::NewRecording));
 
         widget::column::with_children(vec![
@@ -1078,6 +1209,43 @@ impl App {
     fn sidebar<'a>(&'a self, ed: &'a Editor) -> Element<'a, Message> {
         let spacing = cosmic::theme::active().cosmic().spacing;
         let mut col = widget::column::with_children(Vec::new()).spacing(spacing.space_xs);
+
+        // The recording's name and folder.
+        let ext = ed
+            .path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        col = col
+            .push(widget::text::heading("File"))
+            .push(
+                widget::row::with_children(vec![
+                    widget::text_input("Name", ed.name.as_str())
+                        .on_input(Message::NameInput)
+                        .on_submit(|_| Message::Rename)
+                        .on_unfocus(Message::Rename)
+                        .width(Length::Fill)
+                        .into(),
+                    widget::text::body(ext).into(),
+                ])
+                .spacing(spacing.space_xxs)
+                .align_y(Alignment::Center),
+            )
+            .push(
+                widget::row::with_children(vec![
+                    widget::text::caption(format!(
+                        "In {}",
+                        files::folder_label(ed.path.parent().unwrap_or(&ed.path))
+                    ))
+                    .width(Length::Fill)
+                    .into(),
+                    widget::button::text("Move\u{2026}")
+                        .on_press_maybe(ed.export.is_none().then_some(Message::MoveRecording))
+                        .into(),
+                ])
+                .align_y(Alignment::Center),
+            )
+            .push(widget::Space::new().height(Length::Fixed(spacing.space_xs as f32)));
 
         // Zoom settings.
         col = col.push(widget::text::heading("Zoom"));
@@ -1214,7 +1382,7 @@ mod tests {
             }
 
             let t = Instant::now();
-            let mut stream = std::pin::pin!(media::export(PathBuf::from(&video), project.clone(), info.clone(), Format::FullHd));
+            let mut stream = std::pin::pin!(media::export(PathBuf::from(&video), project.clone(), info.clone(), Format::FullHd, media::new_output_path(&PathBuf::from(&out_dir), "Clip", " 1080p", "mp4")));
             while let Some(ev) = stream.next().await {
                 if let ExportEvent::Done(r) = ev {
                     let p = r.unwrap();
@@ -1297,7 +1465,7 @@ mod tests {
             let runs = Format::ALL.iter().map(|f| (*f, project.clone())).chain([(Format::Hd, plain)]);
             for (n, (format, project)) in runs.enumerate() {
                 let t = Instant::now();
-                let mut stream = std::pin::pin!(media::export(PathBuf::from(&video), project, info.clone(), format));
+                let mut stream = std::pin::pin!(media::export(PathBuf::from(&video), project, info.clone(), format, media::new_output_path(&PathBuf::from(&out_dir), "Clip", format.suffix(), format.ext())));
                 while let Some(ev) = stream.next().await {
                     if let ExportEvent::Done(r) = ev {
                         let p = r.unwrap();

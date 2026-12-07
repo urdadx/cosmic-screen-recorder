@@ -374,7 +374,8 @@ impl Format {
         (snap(w), snap(h))
     }
 
-    fn suffix(self) -> &'static str {
+    /// Added to the file name, e.g. " 1080p".
+    pub fn suffix(self) -> &'static str {
         match self {
             Format::Uhd => " 4K",
             Format::FullHd => " 1080p",
@@ -385,10 +386,19 @@ impl Format {
     }
 }
 
-/// Exports the clip with all edits to ~/Videos.
-pub fn export(path: PathBuf, project: Project, info: Info, format: Format) -> impl Stream<Item = ExportEvent> {
+impl Format {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Format::Gif => "gif",
+            _ => "mp4",
+        }
+    }
+}
+
+/// Exports the clip with all edits to `out`.
+pub fn export(path: PathBuf, project: Project, info: Info, format: Format, out: PathBuf) -> impl Stream<Item = ExportEvent> {
     cosmic::iced::stream::channel(4, async move |mut tx| {
-        let result = export_inner(&path, &project, &info, format, &mut tx).await;
+        let result = export_inner(&path, &project, &info, format, out, &mut tx).await;
         let _ = tx.send(ExportEvent::Done(result)).await;
     })
 }
@@ -412,10 +422,10 @@ async fn export_inner(
     project: &Project,
     info: &Info,
     format: Format,
+    out: PathBuf,
     tx: &mut Progress,
 ) -> Result<PathBuf, String> {
     let gif = format == Format::Gif;
-    let out = new_output_path("Clip", format.suffix(), if gif { "gif" } else { "mp4" });
     let length = (project.end - project.start).max(0.1);
     let (w, h) = format.size(info.src_w, info.src_h);
 
@@ -633,8 +643,8 @@ pub fn videos_dir() -> PathBuf {
 }
 
 /// e.g. ~/Videos/Recording 2026-12-05 14-03-22.mp4
-pub fn new_output_path(kind: &str, suffix: &str, ext: &str) -> PathBuf {
-    let dir = videos_dir();
+pub fn new_output_path(dir: &Path, kind: &str, suffix: &str, ext: &str) -> PathBuf {
+    let _ = std::fs::create_dir_all(dir);
     let stamp = local_time_stamp();
     let mut path = dir.join(format!("{kind} {stamp}{suffix}.{ext}"));
     let mut n = 2;

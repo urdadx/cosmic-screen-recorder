@@ -472,8 +472,8 @@ async fn stop(r: &mut Recording) -> u64 {
     written
 }
 
-/// Stops recording and saves the video in ~/Videos. Returns its path.
-pub async fn finish() -> Result<PathBuf, String> {
+/// Stops recording and saves the video in `folder`. Returns its path.
+pub async fn finish(folder: PathBuf) -> Result<PathBuf, String> {
     let mut r = REC.lock().await.take().ok_or("Not recording")?;
     let written = stop(&mut r).await;
     let _ = r.session.close().await;
@@ -490,7 +490,7 @@ pub async fn finish() -> Result<PathBuf, String> {
         return Err(format!("Nothing was recorded. {detail}").trim().to_string());
     }
 
-    let out = crate::media::new_output_path("Recording", "", "mp4");
+    let out = crate::media::new_output_path(&folder, "Recording", "", "mp4");
     let t = std::time::Instant::now();
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(&r.file);

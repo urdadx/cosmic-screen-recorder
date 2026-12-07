@@ -1,12 +1,12 @@
 [package]
 name = "cosmic-screen-recorder"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A light screen recorder for the COSMIC desktop"
 license = "MIT"
 
 [dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "file_chooser"] }
 libc = "0.2"
 tokio = { version = "1", features = ["process", "io-util", "sync", "time", "fs", "rt", "macros"] }
 futures = "0.3"
