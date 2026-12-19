@@ -10,6 +10,7 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "scre
 libc = "0.2"
 tokio = { version = "1", features = ["process", "io-util", "sync", "time", "fs", "rt", "macros"] }
 futures = "0.3"
+ksni = { version = "0.3", default-features = false, features = ["tokio", "ayatana"] }
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"

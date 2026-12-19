@@ -10,6 +10,7 @@ mod project;
 mod recorder;
 mod render;
 mod timeline;
+mod tray;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -138,7 +139,12 @@ enum Message {
     PickerSize(Size),
     /// The still, scaled for a window of this pixel size.
     StillFitted((u32, u32), (u32, u32, Vec<u8>)),
-    Started(Result<(), String>),
+    /// Recording started; says what is recorded, e.g. "eDP-1".
+    Started(Result<String, String>),
+    /// Chosen in the panel indicator's menu.
+    Tray(tray::Action),
+    /// A background job finished with nothing to report.
+    Done,
     Pause,
     Resume,
     Toggled(bool, Result<(), String>),
@@ -234,6 +240,10 @@ fn wallpaper_paths() -> Vec<PathBuf> {
 
 fn app_action(m: Message) -> cosmic::Action<Message> {
     cosmic::Action::App(m)
+}
+
+fn hide_tray() -> Task<Message> {
+    Task::perform(tray::hide(), |_| app_action(Message::Done))
 }
 
 impl Editor {
@@ -379,8 +389,19 @@ impl App {
         }
     }
 
-    /// Fills the screen, see-through, while an area is picked, and goes back
-    /// after.
+    /// Shows the time recorded and pause state in the panel indicator.
+    fn sync_tray(&self) -> Task<Message> {
+        let Mode::Recording {
+            paused, before, since, ..
+        } = &self.mode
+        else {
+            return Task::none();
+        };
+        let secs = (*before + since.map(|t| t.elapsed()).unwrap_or_default()).as_secs();
+        Task::perform(tray::update(secs, *paused), |_| app_action(Message::Done))
+    }
+
+    /// Fills the screen while an area is picked, and goes back after.
     fn full_screen(&mut self, on: bool) -> Task<Message> {
         self.core.window.show_headerbar = !on;
         let Some(id) = self.core.main_window_id() else {
@@ -566,14 +587,31 @@ impl Application for App {
                     return Task::batch([self.full_screen(false), close]);
                 }
             }
-            Message::Started(Ok(())) => {
+            Message::Started(Ok(what)) => {
                 self.mode = Mode::Recording {
                     paused: false,
                     busy: false,
                     before: Duration::ZERO,
                     since: Some(Instant::now()),
                 };
+                return Task::perform(tray::show(what), |_| app_action(Message::Done));
             }
+            Message::Tray(action) => match action {
+                tray::Action::PauseResume => {
+                    if let Mode::Recording { paused, .. } = self.mode {
+                        return self.update(if paused { Message::Resume } else { Message::Pause });
+                    }
+                }
+                tray::Action::Stop => return self.update(Message::Stop),
+                tray::Action::Show => {
+                    if let Some(id) = self.core.main_window_id() {
+                        return Task::batch([
+                            cosmic::iced::window::minimize(id, false),
+                            cosmic::iced::window::gain_focus(id),
+                        ]);
+                    }
+                }
+            },
             Message::Started(Err(e)) => {
                 self.mode = Mode::Idle;
                 if e != "Cancelled" {
@@ -616,19 +654,22 @@ impl Application for App {
                         }
                         Err(e) => self.note = Some(e),
                     }
+                    return self.sync_tray();
                 }
             }
             Message::Stop => {
                 if matches!(self.mode, Mode::Recording { .. }) {
                     self.mode = Mode::Saving;
-                    return Task::perform(recorder::finish(self.settings.folder.clone()), |r| {
+                    let finish = Task::perform(recorder::finish(self.settings.folder.clone()), |r| {
                         app_action(Message::Saved(r))
                     });
+                    return Task::batch([hide_tray(), finish]);
                 }
             }
             Message::Discard => {
                 self.mode = Mode::Saving;
-                return Task::perform(recorder::cancel(), |_| app_action(Message::Discarded));
+                let cancel = Task::perform(recorder::cancel(), |_| app_action(Message::Discarded));
+                return Task::batch([hide_tray(), cancel]);
             }
             Message::Discarded => {
                 if !matches!(self.mode, Mode::Picking { .. }) {
@@ -648,7 +689,8 @@ impl Application for App {
                 self.note = Some(e);
             }
             Message::Tick => {
-                return Task::perform(recorder::check(), |r| app_action(Message::Checked(r)));
+                let check = Task::perform(recorder::check(), |r| app_action(Message::Checked(r)));
+                return Task::batch([check, self.sync_tray()]);
             }
             Message::Checked(Err(e)) => {
                 // The stream ended (shared window closed, or sharing stopped
@@ -656,12 +698,13 @@ impl Application for App {
                 self.note = Some(e);
                 if matches!(self.mode, Mode::Recording { .. }) {
                     self.mode = Mode::Saving;
-                    return Task::perform(recorder::finish(self.settings.folder.clone()), |r| {
+                    let finish = Task::perform(recorder::finish(self.settings.folder.clone()), |r| {
                         app_action(Message::Saved(r))
                     });
+                    return Task::batch([hide_tray(), finish]);
                 }
             }
-            Message::Checked(Ok(())) => {}
+            Message::Checked(Ok(())) | Message::Done => {}
 
             Message::Probed(result) => {
                 let note = &mut self.note;
@@ -1090,7 +1133,8 @@ impl Application for App {
             },
             _ => Subscription::none(),
         };
-        Subscription::batch([keys, extra])
+        let tray = Subscription::run(tray::actions).map(Message::Tray);
+        Subscription::batch([keys, extra, tray])
     }
 
     fn view(&self) -> Element<'_, Message> {

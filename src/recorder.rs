@@ -97,6 +97,9 @@ struct Live {
     wanted: watch::Sender<bool>,
     w: u32,
     h: u32,
+    /// What is captured, for the panel indicator: a display name, or
+    /// "a window".
+    what: String,
 }
 
 /// A screen opened with [`pick`], waiting for an area to be chosen.
@@ -185,6 +188,11 @@ async fn connect(sources: SourceType) -> Result<Live, String> {
         })?;
     let stream = streams.streams().first().ok_or("Nothing was chosen to record")?;
     let node = stream.pipe_wire_node_id();
+    let what = if stream.source_type() == Some(SourceType::WINDOW) {
+        "a window".to_string()
+    } else {
+        display_name(stream.position()).await
+    };
     // Frames are scaled to this size (keeping their shape), so a window
     // that changes size mid-recording still fits.
     let (w, h) = match stream.size() {
@@ -211,11 +219,53 @@ async fn connect(sources: SourceType) -> Result<Live, String> {
         wanted,
         w,
         h,
+        what,
     })
 }
 
-/// Asks the user what to record, then starts recording it.
-pub async fn begin(audio: Audio) -> Result<(), String> {
+/// The name of the display at `position` (e.g. "eDP-1"), from cosmic-randr.
+async fn display_name(position: Option<(i32, i32)>) -> String {
+    let fallback = "a screen".to_string();
+    let Ok(out) = Command::new("cosmic-randr").args(["list", "--kdl"]).output().await else {
+        return fallback;
+    };
+    let outputs = parse_outputs(&String::from_utf8_lossy(&out.stdout));
+    let found = match position {
+        Some(p) => outputs.iter().find(|(_, at)| *at == Some(p)),
+        None => None,
+    };
+    // With one display there is nothing to tell apart.
+    let found = found.or(if outputs.len() == 1 { outputs.first() } else { None });
+    found.map(|(name, _)| name.clone()).unwrap_or(fallback)
+}
+
+/// Enabled displays and their positions, from `cosmic-randr list --kdl`.
+fn parse_outputs(kdl: &str) -> Vec<(String, Option<(i32, i32)>)> {
+    let mut list: Vec<(String, Option<(i32, i32)>)> = Vec::new();
+    for line in kdl.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("output \"") {
+            if let Some((name, attrs)) = rest.split_once('"') {
+                if attrs.contains("enabled=#true") {
+                    list.push((name.to_string(), None));
+                } else {
+                    list.push((String::new(), None));
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix("position ") {
+            let n: Vec<i32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            if let (Some(last), [x, y]) = (list.last_mut(), n.as_slice()) {
+                last.1 = Some((*x, *y));
+            }
+        }
+    }
+    list.retain(|(name, _)| !name.is_empty());
+    list
+}
+
+/// Asks the user what to record, then starts recording it. Returns what is
+/// recorded, e.g. "eDP-1".
+pub async fn begin(audio: Audio) -> Result<String, String> {
     if REC.lock().await.is_some() {
         return Err("Already recording".into());
     }
@@ -253,10 +303,12 @@ pub async fn pick() -> Result<Shot, String> {
     Ok(shot)
 }
 
-/// Starts recording `area` of the screen opened with [`pick`].
-pub async fn begin_area(audio: Audio, area: Crop) -> Result<(), String> {
-    let live = PENDING.lock().await.take().ok_or("Choose a screen first")?;
+/// Starts recording `area` of the screen opened with [`pick`]. Returns what
+/// is recorded, e.g. "part of eDP-1".
+pub async fn begin_area(audio: Audio, area: Crop) -> Result<String, String> {
+    let mut live = PENDING.lock().await.take().ok_or("Choose a screen first")?;
     let crop = area.fit(live.w, live.h);
+    live.what = format!("part of {}", live.what);
     start(live, audio, Some(crop)).await
 }
 
@@ -268,8 +320,9 @@ pub async fn drop_pick() {
     }
 }
 
-/// Starts recording a captured screen or window, or part of it.
-async fn start(live: Live, audio: Audio, crop: Option<Crop>) -> Result<(), String> {
+/// Starts recording a captured screen or window, or part of it. Returns what
+/// is recorded.
+async fn start(live: Live, audio: Audio, crop: Option<Crop>) -> Result<String, String> {
     let mut rec = REC.lock().await;
     if rec.is_some() {
         return Err("Already recording".into());
@@ -281,6 +334,7 @@ async fn start(live: Live, audio: Audio, crop: Option<Crop>) -> Result<(), Strin
         wanted,
         w: fw,
         h: fh,
+        what,
     } = live;
     wanted.send_replace(true);
     let (w, h) = crop.map(|c| (c.w, c.h)).unwrap_or((fw, fh));
@@ -339,7 +393,7 @@ async fn start(live: Live, audio: Audio, crop: Option<Crop>) -> Result<(), Strin
         writer,
         sound,
     });
-    Ok(())
+    Ok(what)
 }
 
 /// Starts capturing and encoding sound.
@@ -785,6 +839,17 @@ mod tests {
         let c = Crop { x: 2, y: 2, w: 4, h: 2 };
         let out = c.apply(&f, fw, fh);
         assert_eq!(out, vec![2, 3, 4, 5, 2, 3, 4, 5, 101, 101, 201, 202]);
+    }
+
+    #[test]
+    fn reads_displays() {
+        let kdl = "output \"eDP-1\" enabled=#true {\n  position 0 150\n}\n\
+                   output \"HDMI-A-1\" enabled=#false {\n  position 1366 0\n}\n\
+                   output \"DP-2\" enabled=#true {\n  position 1366 0\n}\n";
+        assert_eq!(
+            parse_outputs(kdl),
+            vec![("eDP-1".to_string(), Some((0, 150))), ("DP-2".to_string(), Some((1366, 0)))]
+        );
     }
 
     #[test]
