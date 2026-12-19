@@ -8,12 +8,68 @@ use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
 
 use crate::recorder::Audio;
 
+/// How much to compress video: smaller files or better picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    Smaller,
+    Balanced,
+    Best,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 3] = [Quality::Smaller, Quality::Balanced, Quality::Best];
+    pub const LABELS: [&'static str; 3] = ["Smaller files", "Balanced", "Best picture"];
+
+    /// x264 CRF for recording (fast, so a little higher).
+    pub fn record_crf(self) -> u8 {
+        match self {
+            Quality::Smaller => 28,
+            Quality::Balanced => 23,
+            Quality::Best => 18,
+        }
+    }
+
+    /// x264 CRF for exports.
+    pub fn export_crf(self) -> u8 {
+        match self {
+            Quality::Smaller => 24,
+            Quality::Balanced => 20,
+            Quality::Best => 16,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Quality::Smaller => "smaller",
+            Quality::Balanced => "balanced",
+            Quality::Best => "best",
+        }
+    }
+}
+
+/// Frame rates to choose from.
+pub const FRAME_RATES: [u32; 3] = [24, 30, 60];
+pub const FRAME_RATE_LABELS: [&str; 3] = ["24 fps", "30 fps", "60 fps"];
+
+/// File types recordings can be saved as.
+pub const CONTAINERS: [&str; 2] = ["mp4", "mkv"];
+pub const CONTAINER_LABELS: [&str; 2] = ["MP4", "MKV"];
+
 /// Settings kept between runs.
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub audio: Audio,
     /// Where new recordings are saved.
     pub folder: PathBuf,
+    /// Frames per second for recordings and video exports.
+    pub fps: u32,
+    pub quality: Quality,
+    /// Show the mouse pointer in recordings.
+    pub cursor: bool,
+    /// File extension recordings are saved with (one of [`CONTAINERS`]).
+    pub container: &'static str,
+    /// Index into `Format::ALL` used for exports.
+    pub export: usize,
 }
 
 /// ~/.config/cosmic-screen-recorder
@@ -41,12 +97,31 @@ impl Settings {
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(crate::media::videos_dir);
+        let fps = value("fps")
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|f| FRAME_RATES.contains(f))
+            .unwrap_or(30);
+        let quality = value("quality")
+            .and_then(|v| Quality::ALL.into_iter().find(|q| q.key() == v.trim()))
+            .unwrap_or(Quality::Balanced);
+        let container = value("container")
+            .and_then(|v| CONTAINERS.into_iter().find(|c| *c == v.trim()))
+            .unwrap_or("mp4");
+        let export = value("export")
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|i| *i < crate::media::Format::ALL.len())
+            .unwrap_or(1);
         Settings {
             audio: Audio {
                 system: flag("system", true),
                 mic: flag("mic", false),
             },
             folder,
+            fps,
+            quality,
+            cursor: flag("cursor", true),
+            container,
+            export,
         }
     }
 
@@ -54,10 +129,15 @@ impl Settings {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "system={}\nmic={}\nfolder={}\n",
+            "system={}\nmic={}\nfolder={}\nfps={}\nquality={}\ncursor={}\ncontainer={}\nexport={}\n",
             self.audio.system as u8,
             self.audio.mic as u8,
-            self.folder.display()
+            self.folder.display(),
+            self.fps,
+            self.quality.key(),
+            self.cursor as u8,
+            self.container,
+            self.export,
         );
         let _ = std::fs::write(dir.join("settings"), text);
     }
@@ -231,5 +311,28 @@ mod tests {
         assert!(valid_name("a/b").is_err());
         assert_eq!(valid_name(" Demo ").unwrap(), "Demo");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip() {
+        let dir = std::env::temp_dir().join(format!("csr-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        let mut s = Settings::load();
+        assert_eq!((s.fps, s.quality, s.cursor, s.container, s.export), (30, Quality::Balanced, true, "mp4", 1));
+        s.fps = 60;
+        s.quality = Quality::Best;
+        s.cursor = false;
+        s.container = "mkv";
+        s.export = 4;
+        s.save();
+        let t = Settings::load();
+        assert_eq!((t.fps, t.quality, t.cursor, t.container, t.export), (60, Quality::Best, false, "mkv", 4));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

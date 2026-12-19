@@ -32,6 +32,10 @@ use timeline::{Edit, Timeline};
 
 const SMALL: Size = Size::new(560.0, 380.0);
 const LARGE: Size = Size::new(1040.0, 660.0);
+/// The Preferences window: tall enough to show every option.
+/// COSMIC opens new windows at most about two thirds of the screen tall, so
+/// this fits a 768-pixel laptop screen.
+const PREFERENCES: Size = Size::new(560.0, 500.0);
 
 const SOLIDS: [[u8; 3]; 2] = [[24, 24, 28], [238, 238, 242]];
 const GRADIENTS: [([u8; 3], [u8; 3]); 6] = [
@@ -118,10 +122,10 @@ struct App {
     mode: Mode,
     note: Option<String>,
     swatches: Vec<Swatch>,
-    /// Index into `Format::ALL` used for exports.
-    format: usize,
-    /// Sound and save-folder settings.
+    /// Settings kept between runs (shown in the Preferences window).
     settings: files::Settings,
+    /// The Preferences window, while open.
+    preferences: Option<cosmic::iced::window::Id>,
     /// Where the last export went, for the next Save dialog.
     export_dir: Option<PathBuf>,
 }
@@ -188,6 +192,20 @@ enum Message {
     ExportTo(Option<PathBuf>),
     SystemSound(bool),
     Microphone(bool),
+    /// Open or close the Preferences window.
+    ToggleSettings,
+    /// Move the Preferences window (dragging its header).
+    DragPreferences,
+    /// A window was closed.
+    WindowClosed(cosmic::iced::window::Id),
+    /// Index into `files::FRAME_RATES`.
+    SetFrameRate(usize),
+    /// Index into `files::Quality::ALL`.
+    SetQuality(usize),
+    /// Show the mouse pointer in recordings.
+    SetCursor(bool),
+    /// Index into `files::CONTAINERS`.
+    SetContainer(usize),
     /// The preview area's size on screen (logical pixels).
     PreviewArea(Size),
 }
@@ -389,6 +407,86 @@ impl App {
         }
     }
 
+    fn record_options(&self) -> recorder::Options {
+        recorder::Options {
+            audio: self.settings.audio,
+            fps: self.settings.fps,
+            crf: self.settings.quality.record_crf(),
+            cursor: self.settings.cursor,
+        }
+    }
+
+    fn export_options(&self) -> media::ExportOptions {
+        media::ExportOptions {
+            fps: self.settings.fps,
+            crf: self.settings.quality.export_crf(),
+        }
+    }
+
+    /// What the Preferences window shows.
+    fn settings_view(&self) -> Element<'_, Message> {
+        use cosmic::widget::settings;
+        let s = &self.settings;
+        let fps = files::FRAME_RATES.iter().position(|f| *f == s.fps);
+        let quality = files::Quality::ALL.iter().position(|q| *q == s.quality);
+        let container = files::CONTAINERS.iter().position(|c| *c == s.container);
+        let folder = widget::row::with_children(vec![
+            widget::text::body(files::folder_label(&s.folder)).into(),
+            widget::button::text("Change\u{2026}")
+                .on_press(Message::ChooseFolder)
+                .into(),
+        ])
+        .spacing(cosmic::theme::active().cosmic().spacing.space_xs)
+        .align_y(Alignment::Center);
+        let recording = settings::section()
+            .title("Recording")
+            .add(settings::item(
+                "Frame rate",
+                widget::dropdown(&files::FRAME_RATE_LABELS[..], fps, Message::SetFrameRate),
+            ))
+            .add(settings::item(
+                "Quality",
+                widget::dropdown(&files::Quality::LABELS[..], quality, Message::SetQuality),
+            ))
+            .add(settings::item(
+                "Show mouse pointer",
+                widget::toggler(s.cursor).on_toggle(Message::SetCursor),
+            ))
+            .add(settings::item(
+                "Sound",
+                widget::row::with_children(vec![
+                    widget::checkbox(s.audio.system)
+                        .label("System")
+                        .on_toggle(Message::SystemSound)
+                        .into(),
+                    widget::checkbox(s.audio.mic)
+                        .label("Microphone")
+                        .on_toggle(Message::Microphone)
+                        .into(),
+                ])
+                .spacing(cosmic::theme::active().cosmic().spacing.space_m),
+            ))
+            .add(settings::item(
+                "Save as",
+                widget::dropdown(&files::CONTAINER_LABELS[..], container, Message::SetContainer),
+            ))
+            .add(settings::item("Save to", folder));
+        let export = settings::section()
+            .title("Export")
+            .add(settings::item(
+                "Format",
+                widget::dropdown(&Format::LABELS[..], Some(s.export), Message::SetFormat),
+            ));
+        let mut col = widget::column::with_children(vec![recording.into(), export.into()])
+            .spacing(cosmic::theme::active().cosmic().spacing.space_m);
+        if matches!(self.mode, Mode::Recording { .. } | Mode::Choosing | Mode::Picking { .. }) {
+            col = col.push(widget::text::caption(
+                "Changes apply from the next recording.",
+            ));
+        }
+        col.into()
+    }
+
     /// Shows the time recorded and pause state in the panel indicator.
     fn sync_tray(&self) -> Task<Message> {
         let Mode::Recording {
@@ -446,6 +544,40 @@ impl Application for App {
         &mut self.core
     }
 
+    fn view_window(&self, id: cosmic::iced::window::Id) -> Element<'_, Message> {
+        if self.preferences != Some(id) {
+            return widget::Space::new().into();
+        }
+        let spacing = cosmic::theme::active().cosmic().spacing;
+        let header = widget::header_bar()
+            .title("Preferences")
+            .focused(true)
+            .on_drag(Message::DragPreferences)
+            .on_close(Message::ToggleSettings);
+        let body = widget::container(self.settings_view())
+            .padding([spacing.space_xxs, spacing.space_m, spacing.space_m, spacing.space_m]);
+        let page = widget::column::with_children(vec![
+            header.into(),
+            widget::scrollable(body).height(Length::Fill).into(),
+        ]);
+        widget::container(page)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::theme::Container::Background)
+            .into()
+    }
+
+    fn on_close_requested(&self, id: cosmic::iced::window::Id) -> Option<Message> {
+        Some(Message::WindowClosed(id))
+    }
+
+    fn on_escape(&mut self) -> Task<Message> {
+        match self.preferences {
+            Some(id) => cosmic::iced::window::close(id),
+            None => Task::none(),
+        }
+    }
+
     fn init(core: Core, open: Option<PathBuf>) -> (Self, Task<Message>) {
         // Background choices: none, plain colours, gradients, wallpapers.
         let mut swatches = vec![Swatch {
@@ -488,8 +620,8 @@ impl Application for App {
             mode: Mode::Idle,
             note: None,
             swatches,
-            format: 1,
             settings: files::Settings::load(),
+            preferences: None,
             export_dir: None,
         };
         app.core.set_auto_blur(Default::default());
@@ -508,14 +640,14 @@ impl Application for App {
                 self.note = None;
                 self.mode = Mode::Choosing;
                 let resize = self.resize(SMALL);
-                let begin = Task::perform(recorder::begin(self.settings.audio), |r| app_action(Message::Started(r)));
+                let begin = Task::perform(recorder::begin(self.record_options()), |r| app_action(Message::Started(r)));
                 return Task::batch([resize, begin]);
             }
             Message::RecordArea => {
                 self.note = None;
                 self.mode = Mode::Choosing;
                 let resize = self.resize(SMALL);
-                let pick = Task::perform(recorder::pick(), |r| app_action(Message::Picked(r)));
+                let pick = Task::perform(recorder::pick(self.settings.cursor), |r| app_action(Message::Picked(r)));
                 return Task::batch([resize, pick]);
             }
             Message::Picked(Ok(shot)) => {
@@ -574,7 +706,7 @@ impl Application for App {
                         h: a.h.round() as u32,
                     };
                     self.mode = Mode::Choosing;
-                    let begin = Task::perform(recorder::begin_area(self.settings.audio, crop), |r| {
+                    let begin = Task::perform(recorder::begin_area(self.record_options(), crop), |r| {
                         app_action(Message::Started(r))
                     });
                     return Task::batch([self.full_screen(false), begin]);
@@ -660,7 +792,7 @@ impl Application for App {
             Message::Stop => {
                 if matches!(self.mode, Mode::Recording { .. }) {
                     self.mode = Mode::Saving;
-                    let finish = Task::perform(recorder::finish(self.settings.folder.clone()), |r| {
+                    let finish = Task::perform(recorder::finish(self.settings.folder.clone(), self.settings.container), |r| {
                         app_action(Message::Saved(r))
                     });
                     return Task::batch([hide_tray(), finish]);
@@ -698,7 +830,7 @@ impl Application for App {
                 self.note = Some(e);
                 if matches!(self.mode, Mode::Recording { .. }) {
                     self.mode = Mode::Saving;
-                    let finish = Task::perform(recorder::finish(self.settings.folder.clone()), |r| {
+                    let finish = Task::perform(recorder::finish(self.settings.folder.clone(), self.settings.container), |r| {
                         app_action(Message::Saved(r))
                     });
                     return Task::batch([hide_tray(), finish]);
@@ -905,11 +1037,58 @@ impl Application for App {
             }
             Message::SetFormat(i) => {
                 if i < Format::ALL.len() {
-                    self.format = i;
+                    self.settings.export = i;
+                    self.settings.save();
+                }
+            }
+            Message::ToggleSettings => {
+                if let Some(id) = self.preferences {
+                    return cosmic::iced::window::close(id);
+                }
+                let (id, open) = cosmic::iced::window::open(cosmic::iced::window::Settings {
+                    size: PREFERENCES,
+                    min_size: Some(Size::new(420.0, 320.0)),
+                    decorations: false,
+                    ..Default::default()
+                });
+                self.preferences = Some(id);
+                let title = self.set_window_title("Preferences".into(), id);
+                return Task::batch([open.map(|_| app_action(Message::Done)), title]);
+            }
+            Message::DragPreferences => {
+                if let Some(id) = self.preferences {
+                    return cosmic::iced::window::drag(id);
+                }
+            }
+            Message::WindowClosed(id) => {
+                if self.preferences == Some(id) {
+                    self.preferences = None;
+                }
+            }
+            Message::SetFrameRate(i) => {
+                if let Some(f) = files::FRAME_RATES.get(i) {
+                    self.settings.fps = *f;
+                    self.settings.save();
+                }
+            }
+            Message::SetQuality(i) => {
+                if let Some(q) = files::Quality::ALL.get(i) {
+                    self.settings.quality = *q;
+                    self.settings.save();
+                }
+            }
+            Message::SetCursor(on) => {
+                self.settings.cursor = on;
+                self.settings.save();
+            }
+            Message::SetContainer(i) => {
+                if let Some(c) = files::CONTAINERS.get(i) {
+                    self.settings.container = c;
+                    self.settings.save();
                 }
             }
             Message::Export => {
-                let format = self.format;
+                let format = self.settings.export;
                 let export_dir = self.export_dir.clone();
                 if let Some(ed) = self.editor() {
                     if ed.export.is_some() {
@@ -934,7 +1113,8 @@ impl Application for App {
                 }
             }
             Message::ExportTo(out) => {
-                let format = self.format;
+                let format = self.settings.export;
+                let opts = self.export_options();
                 let Some(out) = out else { return Task::none() };
                 self.export_dir = out.parent().map(PathBuf::from);
                 if let Some(ed) = self.editor() {
@@ -949,7 +1129,7 @@ impl Application for App {
                     }
                     ed.playing = false;
                     ed.export = Some(0.0);
-                    let stream = media::export(ed.path.clone(), ed.project.clone(), info, Format::ALL[format], out);
+                    let stream = media::export(ed.path.clone(), ed.project.clone(), info, Format::ALL[format], out, opts);
                     self.note = None;
                     return Task::run(stream, |e| app_action(Message::Exported(e)));
                 }
@@ -1188,6 +1368,9 @@ impl Application for App {
                         widget::button::text("Open")
                             .on_press(Message::OpenFolder(self.settings.folder.clone()))
                             .into(),
+                        widget::button::text("Preferences")
+                            .on_press(Message::ToggleSettings)
+                            .into(),
                     ])
                     .spacing(spacing.space_xs)
                     .align_y(Alignment::Center),
@@ -1381,7 +1564,7 @@ impl App {
             .align_y(Alignment::Center)
             .into(),
             None => widget::row::with_children(vec![
-                widget::dropdown(&Format::LABELS[..], Some(self.format), Message::SetFormat).into(),
+                widget::dropdown(&Format::LABELS[..], Some(self.settings.export), Message::SetFormat).into(),
                 widget::button::suggested("Export")
                     .leading_icon(widget::icon::from_name("document-save-symbolic"))
                     .on_press(Message::Export)
@@ -1616,7 +1799,7 @@ mod tests {
             }
 
             let t = Instant::now();
-            let mut stream = std::pin::pin!(media::export(PathBuf::from(&video), project.clone(), info.clone(), Format::FullHd, media::new_output_path(&PathBuf::from(&out_dir), "Clip", " 1080p", "mp4")));
+            let mut stream = std::pin::pin!(media::export(PathBuf::from(&video), project.clone(), info.clone(), Format::FullHd, media::new_output_path(&PathBuf::from(&out_dir), "Clip", " 1080p", "mp4"), media::ExportOptions::default()));
             while let Some(ev) = stream.next().await {
                 if let ExportEvent::Done(r) = ev {
                     let p = r.unwrap();
@@ -1699,7 +1882,7 @@ mod tests {
             let runs = Format::ALL.iter().map(|f| (*f, project.clone())).chain([(Format::Hd, plain)]);
             for (n, (format, project)) in runs.enumerate() {
                 let t = Instant::now();
-                let mut stream = std::pin::pin!(media::export(PathBuf::from(&video), project, info.clone(), format, media::new_output_path(&PathBuf::from(&out_dir), "Clip", format.suffix(), format.ext())));
+                let mut stream = std::pin::pin!(media::export(PathBuf::from(&video), project, info.clone(), format, media::new_output_path(&PathBuf::from(&out_dir), "Clip", format.suffix(), format.ext()), media::ExportOptions::default()));
                 while let Some(ev) = stream.next().await {
                     if let ExportEvent::Done(r) = ev {
                         let p = r.unwrap();

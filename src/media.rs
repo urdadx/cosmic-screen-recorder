@@ -352,11 +352,12 @@ impl Format {
         }
     }
 
-    fn fps(self) -> f64 {
+    /// Frames per second, for videos exported at `video_fps`.
+    fn fps(self, video_fps: u32) -> f64 {
         match self {
             // GIFs get big quickly; 15 fps still looks smooth for screens.
             Format::Gif => 15.0,
-            _ => FPS,
+            _ => video_fps as f64,
         }
     }
 
@@ -395,10 +396,31 @@ impl Format {
     }
 }
 
+/// Frame rate and quality for video exports, from the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub fps: u32,
+    /// x264 CRF: lower is better picture, bigger file.
+    pub crf: u8,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        ExportOptions { fps: 30, crf: 20 }
+    }
+}
+
 /// Exports the clip with all edits to `out`.
-pub fn export(path: PathBuf, project: Project, info: Info, format: Format, out: PathBuf) -> impl Stream<Item = ExportEvent> {
+pub fn export(
+    path: PathBuf,
+    project: Project,
+    info: Info,
+    format: Format,
+    out: PathBuf,
+    opts: ExportOptions,
+) -> impl Stream<Item = ExportEvent> {
     cosmic::iced::stream::channel(4, async move |mut tx| {
-        let result = export_inner(&path, &project, &info, format, out, &mut tx).await;
+        let result = export_inner(&path, &project, &info, format, out, opts, &mut tx).await;
         let _ = tx.send(ExportEvent::Done(result)).await;
     })
 }
@@ -423,6 +445,7 @@ async fn export_inner(
     info: &Info,
     format: Format,
     out: PathBuf,
+    opts: ExportOptions,
     tx: &mut Progress,
 ) -> Result<PathBuf, String> {
     let gif = format == Format::Gif;
@@ -437,8 +460,8 @@ async fn export_inner(
                 .args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{:.3}", project.start), "-i"])
                 .arg(path)
                 .args(["-t", &format!("{length:.3}")])
-                .args(["-vf", &format!("scale={w}:{h}:flags=lanczos")])
-                .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
+                .args(["-vf", &format!("scale={w}:{h}:flags=lanczos,fps={}", opts.fps)])
+                .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", &opts.crf.to_string()])
                 .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
                 .args(["-map", "0:v:0", "-map", "0:a:0?", "-c:a", "aac", "-b:a", "160k"])
                 .arg(&out),
@@ -458,7 +481,7 @@ async fn export_inner(
     let tmp = gif.then(|| cache_dir().join(format!("gif-{}.mkv", std::process::id())));
     let video_out = tmp.clone().unwrap_or_else(|| out.clone());
     let draw_share = if gif { 0.8 } else { 1.0 };
-    let result = draw_video(path, project, info, format, (w, h), &video_out, draw_share, tx).await;
+    let result = draw_video(path, project, info, format, opts, (w, h), &video_out, draw_share, tx).await;
     let result = match (result, &tmp) {
         (Ok(()), Some(tmp)) => {
             let palette = tmp.with_extension("png");
@@ -513,12 +536,13 @@ async fn draw_video(
     project: &Project,
     info: &Info,
     format: Format,
+    opts: ExportOptions,
     (w, h): (u32, u32),
     out: &Path,
     share: f32,
     tx: &mut Progress,
 ) -> Result<(), String> {
-    let fps = format.fps();
+    let fps = format.fps(opts.fps);
     let length = (project.end - project.start).max(0.1);
 
     // Decode only as much detail as the output can show, even at the
@@ -553,7 +577,8 @@ async fn draw_video(
                 .arg(path)
                 .args(["-map", "0:v", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"]);
         }
-        enc.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-movflags", "+faststart"]);
+        enc.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", &opts.crf.to_string()])
+            .args(["-movflags", "+faststart"]);
     }
     let mut enc = enc
         .arg(out)

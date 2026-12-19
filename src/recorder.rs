@@ -28,7 +28,6 @@ use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-const FPS: f64 = 30.0;
 /// Sound is captured as 48 kHz 16-bit stereo.
 const RATE: f64 = 48000.0;
 const FRAME_BYTES: usize = 4;
@@ -48,6 +47,18 @@ impl Audio {
     fn any(self) -> bool {
         self.system || self.mic
     }
+}
+
+/// How to record, from the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    pub audio: Audio,
+    /// Frames per second.
+    pub fps: u32,
+    /// x264 CRF: lower is better picture, bigger file.
+    pub crf: u8,
+    /// Show the mouse pointer.
+    pub cursor: bool,
 }
 
 /// The video clock: when the first frame was written, moved later by any
@@ -158,7 +169,7 @@ impl std::fmt::Debug for Shot {
 }
 
 /// Asks the user for a screen or window and starts capturing it.
-async fn connect(sources: SourceType) -> Result<Live, String> {
+async fn connect(sources: SourceType, cursor: bool) -> Result<Live, String> {
     let proxy = Screencast::new().await.map_err(err)?;
     let session = proxy
         .create_session(CreateSessionOptions::default())
@@ -168,7 +179,7 @@ async fn connect(sources: SourceType) -> Result<Live, String> {
         .select_sources(
             &session,
             SelectSourcesOptions::default()
-                .set_cursor_mode(CursorMode::EMBEDDED)
+                .set_cursor_mode(if cursor { CursorMode::EMBEDDED } else { CursorMode::HIDDEN })
                 .set_sources(sources)
                 .set_multiple(false)
                 .set_persist_mode(PersistMode::DoNot),
@@ -265,22 +276,22 @@ fn parse_outputs(kdl: &str) -> Vec<(String, Option<(i32, i32)>)> {
 
 /// Asks the user what to record, then starts recording it. Returns what is
 /// recorded, e.g. "eDP-1".
-pub async fn begin(audio: Audio) -> Result<String, String> {
+pub async fn begin(opts: Options) -> Result<String, String> {
     if REC.lock().await.is_some() {
         return Err("Already recording".into());
     }
-    let live = connect(SourceType::MONITOR | SourceType::WINDOW).await?;
-    start(live, audio, None).await
+    let live = connect(SourceType::MONITOR | SourceType::WINDOW, opts.cursor).await?;
+    start(live, opts, None).await
 }
 
 /// Asks the user for a screen and returns a still of it, to choose the area
 /// to record. Recording starts with [`begin_area`].
-pub async fn pick() -> Result<Shot, String> {
+pub async fn pick(cursor: bool) -> Result<Shot, String> {
     if REC.lock().await.is_some() {
         return Err("Already recording".into());
     }
     drop_pick().await;
-    let mut live = connect(SourceType::MONITOR).await?;
+    let mut live = connect(SourceType::MONITOR, cursor).await?;
     let wait = live.latest.wait_for(|f| f.is_some());
     let started = matches!(tokio::time::timeout(Duration::from_secs(5), wait).await, Ok(Ok(_)));
     // The first frames can still show the screen chooser closing.
@@ -305,11 +316,11 @@ pub async fn pick() -> Result<Shot, String> {
 
 /// Starts recording `area` of the screen opened with [`pick`]. Returns what
 /// is recorded, e.g. "part of eDP-1".
-pub async fn begin_area(audio: Audio, area: Crop) -> Result<String, String> {
+pub async fn begin_area(opts: Options, area: Crop) -> Result<String, String> {
     let mut live = PENDING.lock().await.take().ok_or("Choose a screen first")?;
     let crop = area.fit(live.w, live.h);
     live.what = format!("part of {}", live.what);
-    start(live, audio, Some(crop)).await
+    start(live, opts, Some(crop)).await
 }
 
 /// Closes the screen opened with [`pick`] without recording.
@@ -322,7 +333,8 @@ pub async fn drop_pick() {
 
 /// Starts recording a captured screen or window, or part of it. Returns what
 /// is recorded.
-async fn start(live: Live, audio: Audio, crop: Option<Crop>) -> Result<String, String> {
+async fn start(live: Live, opts: Options, crop: Option<Crop>) -> Result<String, String> {
+    let audio = opts.audio;
     let mut rec = REC.lock().await;
     if rec.is_some() {
         return Err("Already recording".into());
@@ -355,9 +367,9 @@ async fn start(live: Live, audio: Audio, crop: Option<Crop>) -> Result<String, S
     let file = dir.join("recording.mkv");
     let mut encoder = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p"])
-        .args(["-s", &format!("{w}x{h}"), "-r", "30", "-i", "-"])
+        .args(["-s", &format!("{w}x{h}"), "-r", &opts.fps.to_string(), "-i", "-"])
         .args(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"])
-        .args(["-crf", "23", "-g", "60"])
+        .args(["-crf", &opts.crf.to_string(), "-g", &(opts.fps * 2).to_string()])
         .arg(&file)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -370,7 +382,7 @@ async fn start(live: Live, audio: Audio, crop: Option<Crop>) -> Result<String, S
     let (state, state_rx) = watch::channel(State::Recording);
     let (clock_tx, clock_rx) = watch::channel(None);
     let crop = crop.map(|c| (c, fw, fh));
-    let writer = tokio::spawn(write_frames(sink, latest, state_rx.clone(), clock_tx, crop));
+    let writer = tokio::spawn(write_frames(sink, latest, state_rx.clone(), clock_tx, crop, opts.fps));
     let sound = if audio.any() {
         match start_sound(audio, &dir, state_rx, clock_rx) {
             Ok(s) => Some(s),
@@ -602,7 +614,9 @@ async fn write_frames(
     clock: watch::Sender<Option<Instant>>,
     // An area to cut out of each `fw`×`fh` frame.
     crop: Option<(Crop, u32, u32)>,
+    fps: u32,
 ) -> u64 {
+    let fps = fps as f64;
     // The clock starts with the first frame.
     while latest.borrow().is_none() {
         if *state.borrow() == State::Stopped {
@@ -613,7 +627,7 @@ async fn write_frames(
             _ = state.changed() => {}
         }
     }
-    let frame_time = Duration::from_secs_f64(1.0 / FPS);
+    let frame_time = Duration::from_secs_f64(1.0 / fps);
     let mut start = Instant::now();
     clock.send_replace(Some(start));
     let mut written = 0u64;
@@ -657,7 +671,7 @@ async fn write_frames(
     }
     let _ = sink.shutdown().await;
     drop(sink);
-    note(&format!("wrote {written} frames ({:.1}s)", written as f64 / FPS));
+    note(&format!("wrote {written} frames ({:.1}s)", written as f64 / fps));
     written
 }
 
@@ -700,8 +714,9 @@ async fn stop(r: &mut Recording) -> u64 {
     written
 }
 
-/// Stops recording and saves the video in `folder`. Returns its path.
-pub async fn finish(folder: PathBuf) -> Result<PathBuf, String> {
+/// Stops recording and saves the video in `folder` as an `ext` file ("mp4"
+/// or "mkv"). Returns its path.
+pub async fn finish(folder: PathBuf, ext: &'static str) -> Result<PathBuf, String> {
     let mut r = REC.lock().await.take().ok_or("Not recording")?;
     let written = stop(&mut r).await;
     let _ = r.session.close().await;
@@ -718,7 +733,7 @@ pub async fn finish(folder: PathBuf) -> Result<PathBuf, String> {
         return Err(format!("Nothing was recorded. {detail}").trim().to_string());
     }
 
-    let out = crate::media::new_output_path(&folder, "Recording", "", "mp4");
+    let out = crate::media::new_output_path(&folder, "Recording", "", ext);
     let t = std::time::Instant::now();
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(&r.file);
@@ -730,8 +745,11 @@ pub async fn finish(folder: PathBuf) -> Result<PathBuf, String> {
     if let Some(f) = sound {
         cmd.arg("-i").arg(f).args(["-map", "0:v", "-map", "1:a"]);
     }
+    cmd.args(["-c", "copy"]);
+    if ext == "mp4" {
+        cmd.args(["-movflags", "+faststart"]);
+    }
     let status = cmd
-        .args(["-c", "copy", "-movflags", "+faststart"])
         .arg(&out)
         .stderr(log_file()?)
         .status()
@@ -894,7 +912,7 @@ mod tests {
             let (_wanted, wanted_rx) = watch::channel(true);
             tokio::spawn(read_frames(capture.stdout.take().unwrap(), w, h, latest_tx, wanted_rx));
             let (clock_tx, _clock_rx) = watch::channel(None);
-            let writer = tokio::spawn(write_frames(encoder.stdin.take().unwrap(), latest_rx, state_rx, clock_tx, None));
+            let writer = tokio::spawn(write_frames(encoder.stdin.take().unwrap(), latest_rx, state_rx, clock_tx, None, 30));
             tokio::time::sleep(Duration::from_secs(2)).await;
             state.send_replace(State::Paused);
             tokio::time::sleep(Duration::from_secs(2)).await;
