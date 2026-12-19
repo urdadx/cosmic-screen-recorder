@@ -2,6 +2,7 @@
 //! video on a timeline with trims, smooth zooms and backgrounds, and export.
 //! Recording and rendering use the CPU only.
 
+mod area;
 mod files;
 mod media;
 mod overlay;
@@ -22,6 +23,7 @@ use cosmic::iced::{event, Alignment, Event, Length, Size, Subscription};
 use cosmic::widget::{self, image::Handle};
 use cosmic::{Application, ApplicationExt, Element};
 
+use area::{Area, AreaPicker, SetArea};
 use media::{ExportEvent, Format, Info, PlayEvent, Playback};
 use overlay::{FocusBox, SetFocus};
 use project::{Camera, Fill, Project};
@@ -53,6 +55,20 @@ enum Mode {
     Idle,
     /// The "what do you want to record" dialog is open.
     Choosing,
+    /// Full screen over a still of the chosen screen: drag to pick the area
+    /// to record.
+    Picking {
+        /// The still as captured.
+        still: Arc<Vec<u8>>,
+        /// What is shown: the still, then a copy at the window's exact pixel
+        /// size so it is drawn without scaling.
+        shown: Handle,
+        /// The pixel size `shown` was made for.
+        fitted: Option<(u32, u32)>,
+        w: u32,
+        h: u32,
+        area: Option<Area>,
+    },
     Recording {
         paused: bool,
         busy: bool,
@@ -112,6 +128,16 @@ struct App {
 #[derive(Debug, Clone)]
 enum Message {
     Record,
+    /// Record part of a screen: choose the screen, then the area.
+    RecordArea,
+    Picked(Result<recorder::Shot, String>),
+    SetArea(SetArea),
+    StartArea,
+    CancelArea,
+    /// The area picker's size on screen (logical pixels).
+    PickerSize(Size),
+    /// The still, scaled for a window of this pixel size.
+    StillFitted((u32, u32), (u32, u32, Vec<u8>)),
     Started(Result<(), String>),
     Pause,
     Resume,
@@ -163,6 +189,12 @@ enum Message {
 impl From<Edit> for Message {
     fn from(e: Edit) -> Self {
         Message::Timeline(e)
+    }
+}
+
+impl From<SetArea> for Message {
+    fn from(a: SetArea) -> Self {
+        Message::SetArea(a)
     }
 }
 
@@ -347,6 +379,23 @@ impl App {
         }
     }
 
+    /// Fills the screen, see-through, while an area is picked, and goes back
+    /// after.
+    fn full_screen(&mut self, on: bool) -> Task<Message> {
+        self.core.window.show_headerbar = !on;
+        let Some(id) = self.core.main_window_id() else {
+            return Task::none();
+        };
+        if on {
+            cosmic::iced::window::set_mode(id, cosmic::iced::window::Mode::Fullscreen)
+        } else {
+            Task::batch([
+                cosmic::iced::window::set_mode(id, cosmic::iced::window::Mode::Windowed),
+                cosmic::iced::window::resize(id, SMALL),
+            ])
+        }
+    }
+
     fn open_editor(&mut self, path: PathBuf) -> Task<Message> {
         self.mode = Mode::Editor(Box::new(Editor::new(path.clone())));
         let probe = Task::perform(media::probe(path), |r| app_action(Message::Probed(r)));
@@ -441,6 +490,82 @@ impl Application for App {
                 let begin = Task::perform(recorder::begin(self.settings.audio), |r| app_action(Message::Started(r)));
                 return Task::batch([resize, begin]);
             }
+            Message::RecordArea => {
+                self.note = None;
+                self.mode = Mode::Choosing;
+                let resize = self.resize(SMALL);
+                let pick = Task::perform(recorder::pick(), |r| app_action(Message::Picked(r)));
+                return Task::batch([resize, pick]);
+            }
+            Message::Picked(Ok(shot)) => {
+                self.mode = Mode::Picking {
+                    shown: Handle::from_rgba(shot.w, shot.h, shot.rgba.as_ref().clone()),
+                    still: shot.rgba,
+                    fitted: None,
+                    w: shot.w,
+                    h: shot.h,
+                    area: None,
+                };
+                return self.full_screen(true);
+            }
+            Message::Picked(Err(e)) => {
+                self.mode = Mode::Idle;
+                if e != "Cancelled" {
+                    self.note = Some(e);
+                }
+            }
+            Message::PickerSize(size) => {
+                let scale = self.core.scale_factor();
+                if let Mode::Picking { still, fitted, w, h, .. } = &mut self.mode {
+                    let px = ((size.width * scale).round() as u32, (size.height * scale).round() as u32);
+                    if px.0 < 16 || px.1 < 16 || *fitted == Some(px) {
+                        return Task::none();
+                    }
+                    *fitted = Some(px);
+                    let (still, w, h) = (still.clone(), *w, *h);
+                    return Task::perform(
+                        async move { area::fit_rgba(&still, w, h, px.0, px.1) },
+                        move |r| app_action(Message::StillFitted(px, r)),
+                    );
+                }
+            }
+            Message::StillFitted(px, (sw, sh, rgba)) => {
+                if let Mode::Picking { shown, fitted, .. } = &mut self.mode {
+                    if *fitted == Some(px) {
+                        *shown = Handle::from_rgba(sw, sh, rgba);
+                    }
+                }
+            }
+            Message::SetArea(SetArea(a)) => {
+                if let Mode::Picking { area, .. } = &mut self.mode {
+                    *area = Some(a);
+                }
+            }
+            Message::StartArea => {
+                if let Mode::Picking { area: Some(a), .. } = &self.mode {
+                    if !a.usable() {
+                        return Task::none();
+                    }
+                    let crop = recorder::Crop {
+                        x: a.x.round() as u32,
+                        y: a.y.round() as u32,
+                        w: a.w.round() as u32,
+                        h: a.h.round() as u32,
+                    };
+                    self.mode = Mode::Choosing;
+                    let begin = Task::perform(recorder::begin_area(self.settings.audio, crop), |r| {
+                        app_action(Message::Started(r))
+                    });
+                    return Task::batch([self.full_screen(false), begin]);
+                }
+            }
+            Message::CancelArea => {
+                if matches!(self.mode, Mode::Picking { .. }) {
+                    self.mode = Mode::Idle;
+                    let close = Task::perform(recorder::drop_pick(), |_| app_action(Message::Discarded));
+                    return Task::batch([self.full_screen(false), close]);
+                }
+            }
             Message::Started(Ok(())) => {
                 self.mode = Mode::Recording {
                     paused: false,
@@ -505,7 +630,11 @@ impl Application for App {
                 self.mode = Mode::Saving;
                 return Task::perform(recorder::cancel(), |_| app_action(Message::Discarded));
             }
-            Message::Discarded => self.mode = Mode::Idle,
+            Message::Discarded => {
+                if !matches!(self.mode, Mode::Picking { .. }) {
+                    self.mode = Mode::Idle;
+                }
+            }
             Message::Saved(Ok(path)) => {
                 self.note = Some(format!(
                     "Recording saved to {} as \u{201c}{}\u{201d}",
@@ -933,6 +1062,8 @@ impl Application for App {
                 match key {
                     Key::Character(c) if c.as_str() == " " => Some(Message::PlayPause),
                     Key::Named(Named::Delete | Named::Backspace) => Some(Message::DeleteZoom),
+                    Key::Named(Named::Enter) => Some(Message::StartArea),
+                    Key::Named(Named::Escape) => Some(Message::CancelArea),
                     _ => None,
                 }
             }
@@ -967,14 +1098,21 @@ impl Application for App {
         let note = self.note.as_deref().map(|n| widget::text::caption(n.to_string()));
 
         let body: Element<Message> = match &self.mode {
+            Mode::Picking { shown, w, h, area, .. } => return self.picking_view(shown, *w, *h, *area),
             Mode::Idle | Mode::Choosing => {
+                let idle = matches!(self.mode, Mode::Idle);
                 let button = widget::button::suggested("Record screen")
                     .leading_icon(widget::icon::from_name("media-record-symbolic"))
-                    .on_press_maybe(matches!(self.mode, Mode::Idle).then_some(Message::Record));
+                    .on_press_maybe(idle.then_some(Message::Record));
+                let area_button = widget::button::standard("Record area")
+                    .leading_icon(widget::icon::from_name("edit-select-all-symbolic"))
+                    .on_press_maybe(idle.then_some(Message::RecordArea));
                 let mut col = widget::column::with_children(vec![
                     widget::text::title3("Screen Recorder").into(),
-                    widget::text::body("Pick a screen or window, record, then edit the clip.").into(),
-                    button.into(),
+                    widget::text::body("Pick a screen, a window or an area, record, then edit the clip.").into(),
+                    widget::row::with_children(vec![button.into(), area_button.into()])
+                        .spacing(spacing.space_s)
+                        .into(),
                     widget::row::with_children(vec![
                         widget::checkbox(self.settings.audio.system)
                             .label("System sound")
@@ -1063,6 +1201,58 @@ impl Application for App {
 }
 
 impl App {
+    /// A still of the chosen screen to drag the recording area on.
+    fn picking_view(&self, shown: &Handle, w: u32, h: u32, area: Option<Area>) -> Element<'_, Message> {
+        let spacing = cosmic::theme::active().cosmic().spacing;
+        let ready = area.is_some_and(|a| a.usable());
+        let hint = if ready {
+            "Press Enter or Record to start. Drag again to change the area."
+        } else {
+            "Drag to choose the area to record. Esc cancels."
+        };
+        let bar = widget::container(
+            widget::row::with_children(vec![
+                widget::text::body(hint).into(),
+                widget::button::standard("Cancel").on_press(Message::CancelArea).into(),
+                widget::button::suggested("Record")
+                    .leading_icon(widget::icon::from_name("media-record-symbolic"))
+                    .on_press_maybe(ready.then_some(Message::StartArea))
+                    .into(),
+            ])
+            .spacing(spacing.space_s)
+            .align_y(Alignment::Center),
+        )
+        .padding(spacing.space_s)
+        .class(cosmic::theme::Container::Dialog(true));
+        let picker = canvas(AreaPicker {
+            frame_w: w as f32,
+            frame_h: h as f32,
+            area,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+        let bar = widget::container(bar)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .padding(spacing.space_m);
+        // Once `shown` matches the window's pixels this draws it 1:1.
+        let still = widget::image(shown.clone())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(cosmic::iced::ContentFit::Contain)
+            .filter_method(cosmic::iced::widget::image::FilterMethod::Nearest);
+        let stack = Stack::new()
+            .push(still)
+            .push(picker)
+            .push(bar)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        cosmic::iced::widget::sensor(stack)
+            .on_show(Message::PickerSize)
+            .on_resize(Message::PickerSize)
+            .into()
+    }
+
     fn editor_view<'a>(
         &'a self,
         ed: &'a Editor,

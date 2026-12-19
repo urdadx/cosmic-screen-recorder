@@ -86,12 +86,76 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Asks the user what to record, then starts recording it.
-pub async fn begin(audio: Audio) -> Result<(), String> {
-    let mut rec = REC.lock().await;
-    if rec.is_some() {
-        return Err("Already recording".into());
+/// A screen or window being captured, before recording starts.
+struct Live {
+    session: Session<Screencast>,
+    capture: Child,
+    /// The newest frame, w×h I420.
+    latest: watch::Receiver<Option<Arc<Vec<u8>>>>,
+    /// Whether frames are wanted. Off while an area is picked, so the
+    /// screen is not converted for nothing.
+    wanted: watch::Sender<bool>,
+    w: u32,
+    h: u32,
+}
+
+/// A screen opened with [`pick`], waiting for an area to be chosen.
+static PENDING: Mutex<Option<Live>> = Mutex::const_new(None);
+
+/// Part of the captured picture, in its pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crop {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Crop {
+    /// Keeps the area inside a `fw`×`fh` picture, on even pixels (needed for
+    /// 4:2:0 video) and at least 16 pixels across.
+    fn fit(self, fw: u32, fh: u32) -> Crop {
+        let w = self.w.clamp(16, fw) & !1;
+        let h = self.h.clamp(16, fh) & !1;
+        let x = self.x.min(fw - w) & !1;
+        let y = self.y.min(fh - h) & !1;
+        Crop { x, y, w, h }
     }
+
+    /// Cuts this area out of a packed `fw`×`fh` I420 frame.
+    fn apply(&self, frame: &[u8], fw: u32, fh: u32) -> Vec<u8> {
+        let (fw, fh) = (fw as usize, fh as usize);
+        let (x, y, w, h) = (self.x as usize, self.y as usize, self.w as usize, self.h as usize);
+        let mut out = Vec::with_capacity(w * h * 3 / 2);
+        for row in frame[..fw * fh].chunks_exact(fw).skip(y).take(h) {
+            out.extend_from_slice(&row[x..x + w]);
+        }
+        let (fcw, fch) = (fw / 2, fh / 2);
+        for plane in frame[fw * fh..].chunks_exact(fcw * fch).take(2) {
+            for row in plane.chunks_exact(fcw).skip(y / 2).take(h / 2) {
+                out.extend_from_slice(&row[x / 2..x / 2 + w / 2]);
+            }
+        }
+        out
+    }
+}
+
+/// A still of the screen to choose an area on.
+#[derive(Clone)]
+pub struct Shot {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Shot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Shot({}x{})", self.w, self.h)
+    }
+}
+
+/// Asks the user for a screen or window and starts capturing it.
+async fn connect(sources: SourceType) -> Result<Live, String> {
     let proxy = Screencast::new().await.map_err(err)?;
     let session = proxy
         .create_session(CreateSessionOptions::default())
@@ -102,7 +166,7 @@ pub async fn begin(audio: Audio) -> Result<(), String> {
             &session,
             SelectSourcesOptions::default()
                 .set_cursor_mode(CursorMode::EMBEDDED)
-                .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+                .set_sources(sources)
                 .set_multiple(false)
                 .set_persist_mode(PersistMode::DoNot),
         )
@@ -124,7 +188,7 @@ pub async fn begin(audio: Audio) -> Result<(), String> {
     // Frames are scaled to this size (keeping their shape), so a window
     // that changes size mid-recording still fits.
     let (w, h) = match stream.size() {
-        Some((w, h)) if w >= 2 && h >= 2 => ((w as u32) & !1, (h as u32) & !1),
+        Some((w, h)) if w >= 16 && h >= 16 => ((w as u32) & !1, (h as u32) & !1),
         _ => (1920, 1080),
     };
     let fd: OwnedFd = proxy
@@ -132,17 +196,106 @@ pub async fn begin(audio: Audio) -> Result<(), String> {
         .await
         .map_err(err)?;
 
+    let _ = std::fs::remove_file(log_path());
+    note(&format!("capturing node {node} at {w}x{h}"));
+    let mut capture = spawn_capture(&fd, node, w, h)?;
+    drop(fd);
+    let frames = capture.stdout.take().ok_or("capture failed")?;
+    let (latest_tx, latest) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
+    let (wanted, wanted_rx) = watch::channel(true);
+    tokio::spawn(read_frames(frames, w, h, latest_tx, wanted_rx));
+    Ok(Live {
+        session,
+        capture,
+        latest,
+        wanted,
+        w,
+        h,
+    })
+}
+
+/// Asks the user what to record, then starts recording it.
+pub async fn begin(audio: Audio) -> Result<(), String> {
+    if REC.lock().await.is_some() {
+        return Err("Already recording".into());
+    }
+    let live = connect(SourceType::MONITOR | SourceType::WINDOW).await?;
+    start(live, audio, None).await
+}
+
+/// Asks the user for a screen and returns a still of it, to choose the area
+/// to record. Recording starts with [`begin_area`].
+pub async fn pick() -> Result<Shot, String> {
+    if REC.lock().await.is_some() {
+        return Err("Already recording".into());
+    }
+    drop_pick().await;
+    let mut live = connect(SourceType::MONITOR).await?;
+    let wait = live.latest.wait_for(|f| f.is_some());
+    let started = matches!(tokio::time::timeout(Duration::from_secs(5), wait).await, Ok(Ok(_)));
+    // The first frames can still show the screen chooser closing.
+    if started {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let frame = live.latest.borrow().clone();
+    let Some(frame) = frame else {
+        let _ = live.capture.kill().await;
+        let _ = live.session.close().await;
+        return Err("Could not get a picture of the screen".into());
+    };
+    let shot = Shot {
+        w: live.w,
+        h: live.h,
+        rgba: Arc::new(crate::render::yuv_to_rgba(&frame, live.w, live.h)),
+    };
+    live.wanted.send_replace(false);
+    *PENDING.lock().await = Some(live);
+    Ok(shot)
+}
+
+/// Starts recording `area` of the screen opened with [`pick`].
+pub async fn begin_area(audio: Audio, area: Crop) -> Result<(), String> {
+    let live = PENDING.lock().await.take().ok_or("Choose a screen first")?;
+    let crop = area.fit(live.w, live.h);
+    start(live, audio, Some(crop)).await
+}
+
+/// Closes the screen opened with [`pick`] without recording.
+pub async fn drop_pick() {
+    if let Some(mut live) = PENDING.lock().await.take() {
+        let _ = live.capture.kill().await;
+        let _ = live.session.close().await;
+    }
+}
+
+/// Starts recording a captured screen or window, or part of it.
+async fn start(live: Live, audio: Audio, crop: Option<Crop>) -> Result<(), String> {
+    let mut rec = REC.lock().await;
+    if rec.is_some() {
+        return Err("Already recording".into());
+    }
+    let Live {
+        session,
+        capture,
+        latest,
+        wanted,
+        w: fw,
+        h: fh,
+    } = live;
+    wanted.send_replace(true);
+    let (w, h) = crop.map(|c| (c.w, c.h)).unwrap_or((fw, fh));
+
     let cache = std::env::var("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache"));
     let dir = cache.join("cosmic-screen-recorder").join(std::process::id().to_string());
-    let _ = std::fs::remove_file(log_path());
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(err)?;
-    note(&format!("recording node {node} at {w}x{h}"));
+    match crop {
+        Some(c) => note(&format!("recording {w}x{h} at {},{} of {fw}x{fh}", c.x, c.y)),
+        None => note(&format!("recording {w}x{h}")),
+    }
 
-    let mut capture = spawn_capture(&fd, node, w, h)?;
-    drop(fd);
     // Matroska stays playable even if the encoder is stopped abruptly; it is
     // turned into an MP4 when recording ends.
     let file = dir.join("recording.mkv");
@@ -159,13 +312,11 @@ pub async fn begin(audio: Audio) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
 
-    let frames = capture.stdout.take().ok_or("capture failed")?;
     let sink = encoder.stdin.take().ok_or("encoder failed")?;
-    let (latest_tx, latest_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
     let (state, state_rx) = watch::channel(State::Recording);
     let (clock_tx, clock_rx) = watch::channel(None);
-    tokio::spawn(read_frames(frames, w, h, latest_tx));
-    let writer = tokio::spawn(write_frames(sink, latest_rx, state_rx.clone(), clock_tx));
+    let crop = crop.map(|c| (c, fw, fh));
+    let writer = tokio::spawn(write_frames(sink, latest, state_rx.clone(), clock_tx, crop));
     let sound = if audio.any() {
         match start_sound(audio, &dir, state_rx, clock_rx) {
             Ok(s) => Some(s),
@@ -344,6 +495,7 @@ async fn read_frames(
     w: u32,
     h: u32,
     latest: watch::Sender<Option<Arc<Vec<u8>>>>,
+    mut wanted: watch::Receiver<bool>,
 ) {
     let (w, h) = (w as usize, h as usize);
     let (cw, ch) = (w / 2, h / 2);
@@ -352,10 +504,26 @@ async fn read_frames(
     let gst_size = y_stride * h + 2 * c_stride * ch;
     let mut raw = vec![0u8; gst_size];
     let mut first = true;
+    // Frames read before this are old and are dropped.
+    let mut fresh_from: Option<Instant> = None;
     loop {
+        if !*wanted.borrow() {
+            // Stop reading: GStreamer then stops converting and its queue
+            // drops frames.
+            latest.send_replace(None);
+            if wanted.wait_for(|w| *w).await.is_err() {
+                return;
+            }
+            // What was held back shows the area picker, which takes a
+            // moment to leave the screen.
+            fresh_from = Some(Instant::now() + Duration::from_millis(400));
+        }
         if frames.read_exact(&mut raw).await.is_err() {
             note("capture ended");
             return;
+        }
+        if fresh_from.is_some_and(|t| Instant::now() < t) {
+            continue;
         }
         if first {
             note("first frame");
@@ -378,6 +546,8 @@ async fn write_frames(
     mut latest: watch::Receiver<Option<Arc<Vec<u8>>>>,
     mut state: watch::Receiver<State>,
     clock: watch::Sender<Option<Instant>>,
+    // An area to cut out of each `fw`×`fh` frame.
+    crop: Option<(Crop, u32, u32)>,
 ) -> u64 {
     // The clock starts with the first frame.
     while latest.borrow().is_none() {
@@ -421,6 +591,10 @@ async fn write_frames(
             continue;
         }
         let Some(frame) = latest.borrow().clone() else { break };
+        let frame = match crop {
+            Some((c, fw, fh)) => Arc::new(c.apply(&frame, fw, fh)),
+            None => frame,
+        };
         if sink.write_all(&frame).await.is_err() {
             note("encoder stopped taking frames");
             break;
@@ -541,6 +715,7 @@ pub async fn check() -> Result<(), String> {
 
 /// Throws the current recording away.
 pub async fn cancel() {
+    drop_pick().await;
     if let Some(mut r) = REC.lock().await.take() {
         r.state.send_replace(State::Stopped);
         r.writer.abort();
@@ -600,6 +775,24 @@ fn note(msg: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn crop_cuts_planes() {
+        // 8x4 frame: Y holds its column number, U 100+row, V 200+column.
+        let (fw, fh) = (8u32, 4u32);
+        let mut f: Vec<u8> = (0..fh).flat_map(|_| 0..fw as u8).collect();
+        f.extend((0..fh / 2).flat_map(|r| std::iter::repeat(100 + r as u8).take(fw as usize / 2)));
+        f.extend((0..fh / 2).flat_map(|_| (0..fw as u8 / 2).map(|c| 200 + c)));
+        let c = Crop { x: 2, y: 2, w: 4, h: 2 };
+        let out = c.apply(&f, fw, fh);
+        assert_eq!(out, vec![2, 3, 4, 5, 2, 3, 4, 5, 101, 101, 201, 202]);
+    }
+
+    #[test]
+    fn crop_fits_inside() {
+        let c = Crop { x: 1915, y: 3, w: 101, h: 7 }.fit(1920, 1080);
+        assert_eq!(c, Crop { x: 1820, y: 2, w: 100, h: 16 });
+    }
+
     /// Feeds frames from a test source that sends one every 2 s (with odd
     /// timestamps not mattering), records 6 s with a 2 s pause, and checks
     /// the video is 4 s long. Set RECORDER_TEST_OUT to a folder.
@@ -633,9 +826,10 @@ mod tests {
                 .unwrap();
             let (latest_tx, latest_rx) = watch::channel(None);
             let (state, state_rx) = watch::channel(State::Recording);
-            tokio::spawn(read_frames(capture.stdout.take().unwrap(), w, h, latest_tx));
+            let (_wanted, wanted_rx) = watch::channel(true);
+            tokio::spawn(read_frames(capture.stdout.take().unwrap(), w, h, latest_tx, wanted_rx));
             let (clock_tx, _clock_rx) = watch::channel(None);
-            let writer = tokio::spawn(write_frames(encoder.stdin.take().unwrap(), latest_rx, state_rx, clock_tx));
+            let writer = tokio::spawn(write_frames(encoder.stdin.take().unwrap(), latest_rx, state_rx, clock_tx, None));
             tokio::time::sleep(Duration::from_secs(2)).await;
             state.send_replace(State::Paused);
             tokio::time::sleep(Duration::from_secs(2)).await;
